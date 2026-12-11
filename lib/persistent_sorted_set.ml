@@ -77,21 +77,49 @@ let cache_storage settings storage =
   in
   match settings.ref_type with
   | Strong ->
+      (* Strong refs keep hot nodes resident, but an unbounded table would
+         pin the whole index in memory on large graphs. Bound the cache with
+         LRU eviction: storage is the source of truth, so evicted nodes are
+         simply restored again on the next access. The tick scan on eviction
+         is O(capacity) but runs only once per insert into a full cache. *)
+      let max_nodes = 1024 in
       let cache = Hashtbl.create 128 in
+      let tick = ref 0 in
+      let insert address node =
+        incr tick;
+        if Hashtbl.length cache >= max_nodes && not (Hashtbl.mem cache address)
+        then (
+          let oldest_addr =
+            Hashtbl.fold
+              (fun addr (_, t) best ->
+                match best with
+                | None -> Some (addr, t)
+                | Some (_, best_tick) ->
+                    if t < best_tick then Some (addr, t) else best)
+              cache None
+          in
+          (match oldest_addr with
+           | Some (addr, _) -> Hashtbl.remove cache addr
+           | None -> ()));
+        Hashtbl.replace cache address (node, !tick)
+      in
       {
         store_node =
           (fun ?address node ->
             let address = storage.store_node ?address node in
-            Hashtbl.replace cache address node;
+            insert address node;
             address);
         restore_node =
           (fun address ->
             match Hashtbl.find_opt cache address with
-            | Some node -> Some node
+            | Some (node, _) ->
+                incr tick;
+                Hashtbl.replace cache address (node, !tick);
+                Some node
             | None -> (
                 match restore_uncached address with
                 | Some node ->
-                    Hashtbl.replace cache address node;
+                    insert address node;
                     Some node
                 | None -> None));
         accessed = storage.accessed;
