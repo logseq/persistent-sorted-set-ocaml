@@ -623,6 +623,49 @@ let test_ref_type_controls_restored_node_cache () =
       "weak ref-type should allow restored nodes to be released and fetched \
        again"
 
+let test_strong_cache_eviction_reloads_nodes () =
+  (* enough nodes to exceed the bounded strong cache: branching 4 over 5000
+     items makes ~1250 leaves plus branches, well past the 1024 cap *)
+  let memory = Hashtbl.create 16 in
+  let writes = ref 0 in
+  let reads = ref 0 in
+  let storage =
+    {
+      store_node =
+        (fun ?address:given_address node ->
+          incr writes;
+          let address = match given_address with Some a -> a | None -> "node-" ^ string_of_int !writes in
+          Hashtbl.replace memory address node;
+          address);
+      restore_node =
+        (fun address ->
+          incr reads;
+          Hashtbl.find_opt memory address);
+      accessed = (fun _ -> ());
+    }
+  in
+  let settings = { branching_factor = 4; ref_type = Strong } in
+  let root, _ =
+    store
+      (of_list_by ~storage ~settings ~cmp:compare (irange 0 4999))
+  in
+  let strong =
+    match restore ~cmp:compare ~settings storage root with
+    | Some restored -> restored
+    | None -> failwith "strong restore should find the stored root"
+  in
+  let count_all = List.length (to_list strong) in
+  assert_equal_int "all items visible after eviction-prone scan" 5000 count_all;
+  if not (mem 0 strong && mem 4999 strong && mem 2500 strong) then
+    failwith "evicted and reloaded nodes should still answer membership";
+  (* scanning the whole set touches more nodes than the cache holds, so
+     reloading through storage must have happened *)
+  let reads_after_first_pass = !reads in
+  let count_again = List.length (to_list strong) in
+  assert_equal_int "second pass keeps all items visible" 5000 count_again;
+  if !reads <= reads_after_first_pass then
+    failwith "evicted nodes should be reloaded from storage on later access"
+
 let test_reclaimable_ref_types_release_restored_nodes_after_gc () =
   let check ref_type label =
     let memory = Hashtbl.create 16 in
@@ -2494,6 +2537,7 @@ let () =
   test_restore_preserves_settings_for_later_edits ();
   test_ref_type_controls_restored_node_cache ();
   test_reclaimable_ref_types_release_restored_nodes_after_gc ();
+  test_strong_cache_eviction_reloads_nodes ();
   test_settings_validate_branching_factor ();
   test_of_sorted_array_uses_sorted_input_and_settings ();
   test_sorted_order_and_uniqueness ();
