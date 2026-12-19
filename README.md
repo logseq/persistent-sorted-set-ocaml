@@ -14,7 +14,7 @@ The library provides a persistent ordered set data structure intended for DataSc
 
 Requirements:
 
-- OCaml 5.5.2, opam 2.6.1, Dune 3.24.2, Melange 7.0.1-55, js_of_ocaml 6.5.0, js_of_ocaml-compiler 6.5.0 (pinned in `dune-project`; do not upgrade independently)
+- OCaml 5.5.2, opam 2.6.1, Dune 3.24.2, Melange 7.0.1-55, js_of_ocaml 6.5.0, js_of_ocaml-compiler 6.5.0 (fixed toolchain; do not upgrade independently)
 - Node.js for js_of_ocaml smoke tests
 
 Common commands:
