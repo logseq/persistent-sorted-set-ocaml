@@ -124,24 +124,27 @@ let cache_storage settings storage =
          themselves are strong. Bound them like the strong cache; otherwise
          every historical node address remains reachable forever. *)
       let max_nodes = 1024 in
+      (* Evict a batch so the eviction-order scan is amortized across many
+         inserts instead of running for every new address in a full cache. *)
+      let eviction_batch = 256 in
       let cache = Hashtbl.create 128 in
       let tick = ref 0 in
       let insert address node =
         incr tick;
         if Hashtbl.length cache >= max_nodes && not (Hashtbl.mem cache address)
         then (
-          let oldest_addr =
-            Hashtbl.fold
-              (fun addr (_, t) best ->
-                match best with
-                | None -> Some (addr, t)
-                | Some (_, best_tick) ->
-                    if t < best_tick then Some (addr, t) else best)
-              cache None
+          let entries =
+            Hashtbl.fold (fun addr (_, t) acc -> (t, addr) :: acc) cache []
+            |> List.sort compare
           in
-          (match oldest_addr with
-           | Some (addr, _) -> Hashtbl.remove cache addr
-           | None -> ()));
+          let rec evict_batch n = function
+            | [] -> ()
+            | (_, addr) :: rest when n > 0 ->
+                Hashtbl.remove cache addr;
+                evict_batch (n - 1) rest
+            | _ -> ()
+          in
+          evict_batch eviction_batch entries);
         let slot = Platform_weak_slot.create () in
         Platform_weak_slot.set slot node;
         Hashtbl.replace cache address (slot, !tick)
