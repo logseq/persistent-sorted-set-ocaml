@@ -391,6 +391,29 @@ let bench_stored_nested_underfull_remove_4k () =
   done;
   consume_int (count !set)
 
+
+(* A branching factor of four puts the initial 5,000-item tree well above
+   the 1,024-entry cache bound, so every run exercises cache eviction. *)
+let bench_cache_eviction_write_cycles () =
+  let storage = build_storage () in
+  let settings = { branching_factor = 4; ref_type = Weak } in
+  let initial =
+    of_sorted_array_by ~storage ~settings ~cmp:compare
+      (Array.init 5_000 Fun.id)
+  in
+  let _, stored = store initial in
+  let set = ref stored in
+  for cycle = 0 to 7 do
+    let first_added = 10_000 + (cycle * 500) in
+    for i = 0 to 499 do
+      set := add (first_added + i) !set
+    done;
+    for i = 0 to 499 do
+      set := remove (first_added + i) !set
+    done
+  done;
+  consume_int (count !set)
+
 let benches =
   [
     ("empty-1M", bench_empty_1m);
@@ -433,6 +456,7 @@ let benches =
     ("stored-underfull-remove-4K", bench_stored_underfull_remove_4k);
     ( "stored-nested-underfull-remove-4K",
       bench_stored_nested_underfull_remove_4k );
+    ("cache-eviction-write-cycles", bench_cache_eviction_write_cycles);
   ]
 
 let run_for duration_ms f =
