@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ocaml-compiler: ["5.2.1"]
+        ocaml-compiler: ["5.5.2"]
 
     steps:
       - name: Checkout
@@ -53,7 +53,9 @@ jobs:
           "$browser" --version
 
       - name: Install OCaml dependencies
-        run: opam install . --deps-only --with-test -y
+        run: |
+          opam pin add --no-action --yes dune 3.24.2
+          opam install . --deps-only --with-test -y
 
       - name: Checkout upstream persistent-sorted-set
         run: |
