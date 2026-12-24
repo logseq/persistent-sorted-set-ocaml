@@ -666,6 +666,54 @@ let test_strong_cache_eviction_reloads_nodes () =
   if !reads <= reads_after_first_pass then
     failwith "evicted nodes should be reloaded from storage on later access"
 
+let test_weak_cache_eviction_reloads_nodes () =
+  (* Keep restored node copies alive externally. Then weak slots cannot be
+     collected, so any reload on the second full scan must come from bounded
+     cache eviction rather than ordinary weak-reference collection. *)
+  let memory = Hashtbl.create 16 in
+  let writes = ref 0 in
+  let reads = ref 0 in
+  let restored_nodes = ref [] in
+  let storage =
+    {
+      store_node =
+        (fun ?address:given_address node ->
+          incr writes;
+          let address = match given_address with Some a -> a | None -> "node-" ^ string_of_int !writes in
+          Hashtbl.replace memory address node;
+          address);
+      restore_node =
+        (fun address ->
+          incr reads;
+          match Hashtbl.find_opt memory address with
+          | None -> None
+          | Some stored ->
+              let node = copy_stored_node stored in
+              restored_nodes := node :: !restored_nodes;
+              Some node);
+      accessed = (fun _ -> ());
+    }
+  in
+  let settings = { branching_factor = 4; ref_type = Weak } in
+  let root, _ =
+    store
+      (of_list_by ~storage ~settings ~cmp:compare (irange 0 4999))
+  in
+  let weak =
+    match restore ~cmp:compare ~settings storage root with
+    | Some restored -> restored
+    | None -> failwith "weak restore should find the stored root"
+  in
+  let count_all = List.length (to_list weak) in
+  assert_equal_int "all items visible after eviction-prone weak scan" 5000 count_all;
+  let reads_after_first_pass = !reads in
+  let count_again = List.length (to_list weak) in
+  assert_equal_int "second weak scan keeps all items visible" 5000 count_again;
+  if !restored_nodes = [] then
+    failwith "weak test should retain restored nodes externally";
+  if !reads <= reads_after_first_pass then
+    failwith "evicted weak-cache nodes should be reloaded from storage on later access"
+
 let test_reclaimable_ref_types_release_restored_nodes_after_gc () =
   let check ref_type label =
     let memory = Hashtbl.create 16 in
@@ -2538,6 +2586,7 @@ let () =
   test_ref_type_controls_restored_node_cache ();
   test_reclaimable_ref_types_release_restored_nodes_after_gc ();
   test_strong_cache_eviction_reloads_nodes ();
+  test_weak_cache_eviction_reloads_nodes ();
   test_settings_validate_branching_factor ();
   test_of_sorted_array_uses_sorted_input_and_settings ();
   test_sorted_order_and_uniqueness ();

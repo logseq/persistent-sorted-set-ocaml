@@ -66,11 +66,6 @@ let validate_settings settings =
 let settings set = set.set_settings
 
 let cache_storage settings storage =
-  let remember cache address node =
-    let slot = Platform_weak_slot.create () in
-    Platform_weak_slot.set slot node;
-    Hashtbl.replace cache address slot
-  in
   let restore_uncached address =
     storage.accessed address;
     storage.restore_node address
@@ -125,29 +120,58 @@ let cache_storage settings storage =
         accessed = storage.accessed;
       }
   | Weak ->
+      (* Weak slots do not pin node payloads, but the hash-table bindings
+         themselves are strong. Bound them like the strong cache; otherwise
+         every historical node address remains reachable forever. *)
+      let max_nodes = 1024 in
       let cache = Hashtbl.create 128 in
+      let tick = ref 0 in
+      let insert address node =
+        incr tick;
+        if Hashtbl.length cache >= max_nodes && not (Hashtbl.mem cache address)
+        then (
+          let oldest_addr =
+            Hashtbl.fold
+              (fun addr (_, t) best ->
+                match best with
+                | None -> Some (addr, t)
+                | Some (_, best_tick) ->
+                    if t < best_tick then Some (addr, t) else best)
+              cache None
+          in
+          (match oldest_addr with
+           | Some (addr, _) -> Hashtbl.remove cache addr
+           | None -> ()));
+        let slot = Platform_weak_slot.create () in
+        Platform_weak_slot.set slot node;
+        Hashtbl.replace cache address (slot, !tick)
+      in
       {
         store_node =
           (fun ?address node ->
             let address = storage.store_node ?address node in
-            remember cache address node;
+            insert address node;
             address);
         restore_node =
           (fun address ->
             match Hashtbl.find_opt cache address with
-            | Some slot -> (
+            | Some (slot, _) -> (
                 match Platform_weak_slot.get slot with
-                | Some node -> Some node
-                | None -> (
-                    match restore_uncached address with
-                    | Some node ->
-                        remember cache address node;
-                        Some node
-                    | None -> None))
+                | Some node ->
+                    incr tick;
+                    Hashtbl.replace cache address (slot, !tick);
+                    Some node
+                | None ->
+                    Hashtbl.remove cache address;
+                    (match restore_uncached address with
+                     | Some node ->
+                         insert address node;
+                         Some node
+                     | None -> None))
             | None -> (
                 match restore_uncached address with
                 | Some node ->
-                    remember cache address node;
+                    insert address node;
                     Some node
                 | None -> None));
         accessed = storage.accessed;
