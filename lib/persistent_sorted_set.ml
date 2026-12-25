@@ -1322,7 +1322,9 @@ let mem value set =
 let rec fold_address storage f init address =
   match storage.restore_node address with
   | Some (Leaf values) -> Array.fold_left f init values
-  | Some (Branch (_, child_addresses)) ->
+  | Some (Branch (keys, child_addresses)) ->
+      if Array.length keys <> Array.length child_addresses then
+        invalid_arg "branch keys and addresses arity mismatch";
       Array.fold_left
         (fun acc child_address -> fold_address storage f acc child_address)
         init child_addresses
