@@ -1529,9 +1529,13 @@ let reverse_slice_tree storage cmp from_ to_ root =
 
 type 'a cursor_child = Cursor_node of 'a node | Cursor_address of string
 
+type 'a cursor_children =
+  | Cursor_child_nodes of 'a node array
+  | Cursor_child_addresses of string array
+
 type 'a cursor_frame = {
   keys : 'a array;
-  children : 'a cursor_child array;
+  children : 'a cursor_children;
   mutable index : int;
 }
 
@@ -1613,21 +1617,22 @@ let upper_bound_index_len cmp upper values length =
       done;
       !low - 1
 
-let cursor_children_of_addresses keys child_addresses =
-  if Array.length keys <> Array.length child_addresses then
-    invalid_arg "branch keys and addresses arity mismatch";
-  ( keys,
-    Array.map (fun address -> Cursor_address address) child_addresses )
+let cursor_children_length = function
+  | Cursor_child_nodes children -> Array.length children
+  | Cursor_child_addresses addresses -> Array.length addresses
 
-let cursor_children_of_nodes children =
-  Array.map (fun child -> Cursor_node child) children
+let cursor_child_at children index =
+  match children with
+  | Cursor_child_nodes children -> Cursor_node children.(index)
+  | Cursor_child_addresses addresses -> Cursor_address addresses.(index)
 
 let restore_cursor_child storage address =
   match storage.restore_node address with
   | Some (Leaf values) -> `Leaf (values, Array.length values)
   | Some (Branch (keys, child_addresses)) ->
-      let keys, children = cursor_children_of_addresses keys child_addresses in
-      `Branch (keys, children)
+      if Array.length keys <> Array.length child_addresses then
+        invalid_arg "branch keys and addresses arity mismatch";
+      `Branch (keys, Cursor_child_addresses child_addresses)
   | None -> invalid_arg ("stored node not found: " ^ address)
 
 let read_cursor_child storage = function
@@ -1638,7 +1643,7 @@ let read_cursor_child storage = function
       restore_cursor_child (storage_required storage) address
   | Cursor_node (Node.Leaf { values; len; _ }) -> `Leaf (values, len)
   | Cursor_node (Node.Branch { keys; children; _ }) ->
-      `Branch (keys, cursor_children_of_nodes children)
+      `Branch (keys, Cursor_child_nodes children)
   | Cursor_address address ->
       restore_cursor_child (storage_required storage) address
 
@@ -1657,7 +1662,7 @@ let set_cursor_leaf cursor values len =
         upper_bound_index_len cursor.cmp cursor.upper values len)
 
 let push_cursor_branch cursor keys children =
-  if Array.length keys <> Array.length children then
+  if Array.length keys <> cursor_children_length children then
     invalid_arg "branch keys and children arity mismatch";
   let index =
     match cursor.direction with
@@ -1681,7 +1686,7 @@ and next_cursor_child cursor =
   | frame :: rest -> (
       match cursor.direction with
       | Asc ->
-          if frame.index >= Array.length frame.children then (
+          if frame.index >= cursor_children_length frame.children then (
             cursor.stack <- rest;
             next_cursor_child cursor)
           else
@@ -1693,7 +1698,7 @@ and next_cursor_child cursor =
               cursor.stack <- [];
               None)
             else
-              let child = frame.children.(frame.index) in
+              let child = cursor_child_at frame.children frame.index in
               frame.index <- frame.index + 1;
               Some child
       | Desc ->
@@ -1711,7 +1716,7 @@ and next_cursor_child cursor =
               cursor.stack <- [];
               None)
             else
-              let child = frame.children.(frame.index) in
+              let child = cursor_child_at frame.children frame.index in
               frame.index <- frame.index - 1;
               Some child)
 
