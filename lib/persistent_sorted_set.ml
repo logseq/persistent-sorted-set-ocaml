@@ -1295,9 +1295,8 @@ let mem_in_deferred storage order_cmp equality_cmp value address =
   | Stop | Continue -> false
 
 let rec search_node_by_cmp storage cmp value = function
-  | Node.Ref _ as node ->
-      search_node_by_cmp storage cmp value
-        (force_ref_node (storage_required storage) node)
+  | Node.Ref { address; _ } ->
+      search_deferred (storage_required storage) cmp cmp value address
   | Node.Leaf { values; len; _ } ->
       if array_mem_by_cmp_len cmp value values len then Found
       else if len > 0 && cmp value values.(len - 1) <= 0 then Stop
@@ -1330,8 +1329,8 @@ let rec fold_address storage f init address =
   | None -> invalid_arg ("stored node not found: " ^ address)
 
 let rec fold_node storage f init = function
-  | Node.Ref _ as node ->
-      fold_node storage f init (force_ref_node (storage_required storage) node)
+  | Node.Ref { address; _ } ->
+      fold_address (storage_required storage) f init address
   | Node.Leaf { values; len; _ } -> fold_array_prefix f init values len
   | Node.Branch { children; _ } ->
       Array.fold_left
@@ -1467,10 +1466,8 @@ let reverse_slice_deferred storage cmp from_ to_ address =
 
 let rec slice_tree_into storage cmp from_ to_ node acc =
   match node with
-  | Node.Ref _ ->
-      slice_tree_into storage cmp from_ to_
-        (force_ref_node (storage_required storage) node)
-        acc
+  | Node.Ref { address; _ } ->
+      slice_deferred_into (storage_required storage) cmp from_ to_ address acc
   | Node.Leaf { values; len; _ } ->
       slice_array_into_len cmp from_ to_ values len acc
   | Node.Branch { keys; children; _ } ->
@@ -1494,10 +1491,8 @@ let slice_tree storage cmp from_ to_ root =
 
 let rec reverse_slice_tree_into storage cmp from_ to_ node acc =
   match node with
-  | Node.Ref _ ->
-      reverse_slice_tree_into storage cmp from_ to_
-        (force_ref_node (storage_required storage) node)
-        acc
+  | Node.Ref { address; _ } ->
+      reverse_slice_deferred_into (storage_required storage) cmp from_ to_ address acc
   | Node.Leaf { values; len; _ } ->
       reverse_slice_array_into_len cmp from_ to_ values len acc
   | Node.Branch { keys; children; _ } ->
