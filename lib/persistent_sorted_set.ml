@@ -1632,10 +1632,12 @@ let restore_cursor_child storage address =
       `Branch (keys, children)
   | None -> invalid_arg ("stored node not found: " ^ address)
 
-let rec read_cursor_child storage = function
-  | Cursor_node (Node.Ref _ as node) ->
-      read_cursor_child storage
-        (Cursor_node (force_ref_node (storage_required storage) node))
+let read_cursor_child storage = function
+  | Cursor_node (Node.Ref { address; _ }) ->
+      (* Cursors only need branch keys plus child addresses. Decode that
+         lightweight form directly instead of materializing every child Ref
+         of the persistent node and discarding it immediately. *)
+      restore_cursor_child (storage_required storage) address
   | Cursor_node (Node.Leaf { values; len; _ }) -> `Leaf (values, len)
   | Cursor_node (Node.Branch { keys; children; _ }) ->
       `Branch (keys, cursor_children_of_nodes children)
