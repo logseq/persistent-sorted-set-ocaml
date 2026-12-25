@@ -1280,7 +1280,8 @@ let rec search_deferred storage order_cmp equality_cmp value address =
       let key_cmp = route_cmp order_cmp equality_cmp in
       let child_address =
         let length = Array.length keys in
-        if length = 0 || key_cmp value keys.(length - 1) > 0 then None
+        if length = 0 then invalid_arg "tree branch cannot be empty";
+        if key_cmp value keys.(length - 1) > 0 then None
         else Some child_addresses.(find_child_index key_cmp value keys)
       in
       match child_address with
