@@ -1626,27 +1626,6 @@ let cursor_child_at children index =
   | Cursor_child_nodes children -> Cursor_node children.(index)
   | Cursor_child_addresses addresses -> Cursor_address addresses.(index)
 
-let restore_cursor_child storage address =
-  match storage.restore_node address with
-  | Some (Leaf values) -> `Leaf (values, Array.length values)
-  | Some (Branch (keys, child_addresses)) ->
-      if Array.length keys <> Array.length child_addresses then
-        invalid_arg "branch keys and addresses arity mismatch";
-      `Branch (keys, Cursor_child_addresses child_addresses)
-  | None -> invalid_arg ("stored node not found: " ^ address)
-
-let read_cursor_child storage = function
-  | Cursor_node (Node.Ref { address; _ }) ->
-      (* Cursors only need branch keys plus child addresses. Decode that
-         lightweight form directly instead of materializing every child Ref
-         of the persistent node and discarding it immediately. *)
-      restore_cursor_child (storage_required storage) address
-  | Cursor_node (Node.Leaf { values; len; _ }) -> `Leaf (values, len)
-  | Cursor_node (Node.Branch { keys; children; _ }) ->
-      `Branch (keys, Cursor_child_nodes children)
-  | Cursor_address address ->
-      restore_cursor_child (storage_required storage) address
-
 let set_cursor_leaf cursor values len =
   cursor.leaf <- Some values;
   cursor.leaf_index <-
@@ -1674,11 +1653,30 @@ let push_cursor_branch cursor keys children =
   | Some index -> cursor.stack <- { keys; children; index } :: cursor.stack
 
 let rec load_cursor_child cursor child =
-  match read_cursor_child cursor.storage child with
-  | `Leaf (values, len) -> set_cursor_leaf cursor values len
-  | `Branch (keys, children) ->
-      push_cursor_branch cursor keys children;
-      load_next_cursor_leaf cursor
+  match child with
+  | Cursor_node (Node.Ref { address; _ }) ->
+      (* Cursors only need branch keys plus child addresses. Decode that
+         lightweight form directly instead of materializing every child Ref
+         of the persistent node and discarding it immediately. *)
+      load_stored_cursor_child cursor address
+  | Cursor_node (Node.Leaf { values; len; _ }) ->
+      set_cursor_leaf cursor values len
+  | Cursor_node (Node.Branch { keys; children; _ }) ->
+      load_cursor_branch cursor keys (Cursor_child_nodes children)
+  | Cursor_address address -> load_stored_cursor_child cursor address
+
+and load_stored_cursor_child cursor address =
+  match (storage_required cursor.storage).restore_node address with
+  | Some (Leaf values) -> set_cursor_leaf cursor values (Array.length values)
+  | Some (Branch (keys, child_addresses)) ->
+      if Array.length keys <> Array.length child_addresses then
+        invalid_arg "branch keys and addresses arity mismatch";
+      load_cursor_branch cursor keys (Cursor_child_addresses child_addresses)
+  | None -> invalid_arg ("stored node not found: " ^ address)
+
+and load_cursor_branch cursor keys children =
+  push_cursor_branch cursor keys children;
+  load_next_cursor_leaf cursor
 
 and next_cursor_child cursor =
   match cursor.stack with
@@ -1754,52 +1752,56 @@ let cursor_seq storage cmp direction lower upper root =
       leaf_index = 0;
     }
   in
-  let rec next_asc () =
-    init_cursor cursor;
-    match cursor.leaf with
-    | None -> Seq.Nil
-    | Some values ->
-        if cursor.leaf_index >= cursor.leaf_len then (
-          cursor.leaf <- None;
-          load_next_cursor_leaf cursor;
-          next_asc ())
-        else
-          let value = values.(cursor.leaf_index) in
-          cursor.leaf_index <- cursor.leaf_index + 1;
-          Seq.Cons (value, next_asc)
-  in
-  let rec next_desc () =
-    init_cursor cursor;
-    match cursor.leaf with
-    | None -> Seq.Nil
-    | Some values ->
-        if cursor.leaf_index < 0 then (
-          cursor.leaf <- None;
-          load_next_cursor_leaf cursor;
-          next_desc ())
-        else
-          let value = values.(cursor.leaf_index) in
-          let above_upper =
-            match cursor.upper with
-            | Some upper -> cursor.cmp value upper > 0
-            | None -> false
-          in
-          let below_lower =
-            match cursor.lower with
-            | Some lower -> cursor.cmp value lower < 0
-            | None -> false
-          in
-          if above_upper then (
-            cursor.leaf_index <- cursor.leaf_index - 1;
-            next_desc ())
-          else if below_lower then (
-            stop_cursor cursor;
-            Seq.Nil)
-          else (
-            cursor.leaf_index <- cursor.leaf_index - 1;
-            Seq.Cons (value, next_desc))
-  in
-  match direction with Asc -> next_asc | Desc -> next_desc
+  match direction with
+  | Asc ->
+      let rec next_asc () =
+        init_cursor cursor;
+        match cursor.leaf with
+        | None -> Seq.Nil
+        | Some values ->
+            if cursor.leaf_index >= cursor.leaf_len then (
+              cursor.leaf <- None;
+              load_next_cursor_leaf cursor;
+              next_asc ())
+            else
+              let value = values.(cursor.leaf_index) in
+              cursor.leaf_index <- cursor.leaf_index + 1;
+              Seq.Cons (value, next_asc)
+      in
+      next_asc
+  | Desc ->
+      let rec next_desc () =
+        init_cursor cursor;
+        match cursor.leaf with
+        | None -> Seq.Nil
+        | Some values ->
+            if cursor.leaf_index < 0 then (
+              cursor.leaf <- None;
+              load_next_cursor_leaf cursor;
+              next_desc ())
+            else
+              let value = values.(cursor.leaf_index) in
+              let above_upper =
+                match cursor.upper with
+                | Some upper -> cursor.cmp value upper > 0
+                | None -> false
+              in
+              let below_lower =
+                match cursor.lower with
+                | Some lower -> cursor.cmp value lower < 0
+                | None -> false
+              in
+              if above_upper then (
+                cursor.leaf_index <- cursor.leaf_index - 1;
+                next_desc ())
+              else if below_lower then (
+                stop_cursor cursor;
+                Seq.Nil)
+              else (
+                cursor.leaf_index <- cursor.leaf_index - 1;
+                Seq.Cons (value, next_desc))
+      in
+      next_desc
 
 let cursor_fold storage cmp direction lower upper root f init =
   let cursor =
