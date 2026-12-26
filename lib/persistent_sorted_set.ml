@@ -9,6 +9,16 @@ type 'a storage = {
   accessed : string -> unit;
 }
 
+type 'a strong_cache_entry = {
+  strong_node : 'a stored_node;
+  mutable strong_tick : int;
+}
+
+type 'a weak_cache_entry = {
+  weak_slot : 'a stored_node Platform_weak_slot.t;
+  mutable weak_tick : int;
+}
+
 module Node = struct
   type 'a t =
     | Ref of { max_key : 'a; address : string }
@@ -86,17 +96,17 @@ let cache_storage settings storage =
         then (
           let oldest_addr =
             Hashtbl.fold
-              (fun addr (_, t) best ->
+              (fun addr entry best ->
                 match best with
-                | None -> Some (addr, t)
+                | None -> Some (addr, entry.strong_tick)
                 | Some (_, best_tick) ->
-                    if t < best_tick then Some (addr, t) else best)
+                    if entry.strong_tick < best_tick then Some (addr, entry.strong_tick) else best)
               cache None
           in
           (match oldest_addr with
            | Some (addr, _) -> Hashtbl.remove cache addr
            | None -> ()));
-        Hashtbl.replace cache address (node, !tick)
+        Hashtbl.replace cache address { strong_node = node; strong_tick = !tick }
       in
       {
         store_node =
@@ -107,10 +117,10 @@ let cache_storage settings storage =
         restore_node =
           (fun address ->
             match Hashtbl.find_opt cache address with
-            | Some (node, _) ->
+            | Some entry ->
                 incr tick;
-                Hashtbl.replace cache address (node, !tick);
-                Some node
+                entry.strong_tick <- !tick;
+                Some entry.strong_node
             | None -> (
                 match restore_uncached address with
                 | Some node ->
@@ -134,7 +144,7 @@ let cache_storage settings storage =
         if Hashtbl.length cache >= max_nodes && not (Hashtbl.mem cache address)
         then (
           let entries =
-            Hashtbl.fold (fun addr (_, t) acc -> (t, addr) :: acc) cache []
+            Hashtbl.fold (fun addr entry acc -> (entry.weak_tick, addr) :: acc) cache []
             |> List.sort compare
           in
           let rec evict_batch n = function
@@ -147,7 +157,7 @@ let cache_storage settings storage =
           evict_batch eviction_batch entries);
         let slot = Platform_weak_slot.create () in
         Platform_weak_slot.set slot node;
-        Hashtbl.replace cache address (slot, !tick)
+        Hashtbl.replace cache address { weak_slot = slot; weak_tick = !tick }
       in
       {
         store_node =
@@ -158,11 +168,11 @@ let cache_storage settings storage =
         restore_node =
           (fun address ->
             match Hashtbl.find_opt cache address with
-            | Some (slot, _) -> (
-                match Platform_weak_slot.get slot with
+            | Some entry -> (
+                match Platform_weak_slot.get entry.weak_slot with
                 | Some node ->
                     incr tick;
-                    Hashtbl.replace cache address (slot, !tick);
+                    entry.weak_tick <- !tick;
                     Some node
                 | None ->
                     Hashtbl.remove cache address;
