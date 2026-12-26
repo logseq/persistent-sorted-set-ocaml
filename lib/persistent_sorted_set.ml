@@ -1547,6 +1547,7 @@ type 'a cursor_frame = {
   keys : 'a array;
   children : 'a cursor_children;
   mutable index : int;
+  next : 'a cursor_frame option;
 }
 
 type 'a cursor = {
@@ -1557,7 +1558,7 @@ type 'a cursor = {
   upper : 'a option;
   root : 'a cursor_child;
   mutable initialized : bool;
-  mutable stack : 'a cursor_frame list;
+  mutable stack : 'a cursor_frame option;
   mutable leaf : 'a array option;
   mutable leaf_len : int;
   mutable leaf_index : int;
@@ -1565,12 +1566,12 @@ type 'a cursor = {
 
 let first_index_for_lower cmp lower keys =
   match lower with
-  | None -> Some 0
+  | None -> 0
   | Some lower ->
       let length = Array.length keys in
-      if length = 0 then None
-      else if cmp lower keys.(length - 1) > 0 then None
-      else Some (find_child_index cmp lower keys)
+      if length = 0 then -1
+      else if cmp lower keys.(length - 1) > 0 then -1
+      else find_child_index cmp lower keys
 
 let first_child_index_strict key_cmp value keys =
   (* first index whose key is strictly greater than [value]; the last
@@ -1596,10 +1597,10 @@ let first_child_index_strict key_cmp value keys =
 
 let first_index_for_upper cmp upper keys =
   match upper with
-  | None -> if Array.length keys = 0 then None else Some (Array.length keys - 1)
+  | None -> if Array.length keys = 0 then -1 else Array.length keys - 1
   | Some upper ->
       let length = Array.length keys in
-      if length = 0 then None else Some (first_child_index_strict cmp upper keys)
+      if length = 0 then -1 else first_child_index_strict cmp upper keys
 
 let lower_bound_index_len cmp lower values length =
   match lower with
@@ -1631,11 +1632,6 @@ let cursor_children_length = function
   | Cursor_child_nodes children -> Array.length children
   | Cursor_child_addresses addresses -> Array.length addresses
 
-let cursor_child_at children index =
-  match children with
-  | Cursor_child_nodes children -> Cursor_node children.(index)
-  | Cursor_child_addresses addresses -> Cursor_address addresses.(index)
-
 let set_cursor_leaf cursor values len =
   cursor.leaf <- Some values;
   cursor.leaf_index <-
@@ -1658,22 +1654,25 @@ let push_cursor_branch cursor keys children =
     | Asc -> first_index_for_lower cursor.cmp cursor.lower keys
     | Desc -> first_index_for_upper cursor.cmp cursor.upper keys
   in
-  match index with
-  | None -> ()
-  | Some index -> cursor.stack <- { keys; children; index } :: cursor.stack
+  if index >= 0 then
+    cursor.stack <- Some { keys; children; index; next = cursor.stack }
 
 let rec load_cursor_child cursor child =
   match child with
-  | Cursor_node (Node.Ref { address; _ }) ->
+  | Cursor_node node -> load_cursor_node cursor node
+  | Cursor_address address -> load_stored_cursor_child cursor address
+
+and load_cursor_node cursor node =
+  match node with
+  | Node.Ref { address; _ } ->
       (* Cursors only need branch keys plus child addresses. Decode that
          lightweight form directly instead of materializing every child Ref
          of the persistent node and discarding it immediately. *)
       load_stored_cursor_child cursor address
-  | Cursor_node (Node.Leaf { values; len; _ }) ->
+  | Node.Leaf { values; len; _ } ->
       set_cursor_leaf cursor values len
-  | Cursor_node (Node.Branch { keys; children; _ }) ->
+  | Node.Branch { keys; children; _ } ->
       load_cursor_branch cursor keys (Cursor_child_nodes children)
-  | Cursor_address address -> load_stored_cursor_child cursor address
 
 and load_stored_cursor_child cursor address =
   match (storage_required cursor.storage).restore_node address with
@@ -1688,31 +1687,40 @@ and load_cursor_branch cursor keys children =
   push_cursor_branch cursor keys children;
   load_next_cursor_leaf cursor
 
-and next_cursor_child cursor =
+and load_next_cursor_leaf cursor =
   match cursor.stack with
-  | [] -> None
-  | frame :: rest -> (
+  | None -> cursor.leaf <- None
+  | Some frame -> (
       match cursor.direction with
-      | Asc ->
+      | Asc -> (
           if frame.index >= cursor_children_length frame.children then (
-            cursor.stack <- rest;
-            next_cursor_child cursor)
+            cursor.stack <- frame.next;
+            load_next_cursor_leaf cursor)
           else
-            let previous_key =
-              if frame.index = 0 then None
-              else Some frame.keys.(frame.index - 1)
+            let after_upper =
+              match cursor.upper with
+              | Some upper when frame.index > 0 ->
+                  cursor.cmp frame.keys.(frame.index - 1) upper > 0
+              | Some _ | None -> false
             in
-            if child_after_range cursor.cmp cursor.upper previous_key then (
-              cursor.stack <- [];
-              None)
+            if after_upper then (
+              cursor.stack <- None;
+              cursor.leaf <- None)
             else
-              let child = cursor_child_at frame.children frame.index in
-              frame.index <- frame.index + 1;
-              Some child
-      | Desc ->
+              let index = frame.index in
+              frame.index <- index + 1;
+              (match frame.children with
+              | Cursor_child_nodes children ->
+                  load_cursor_node cursor children.(index)
+              | Cursor_child_addresses addresses ->
+                  load_stored_cursor_child cursor addresses.(index));
+              match cursor.leaf with
+              | Some _ when cursor.leaf_len = 0 -> load_next_cursor_leaf cursor
+              | _ -> ())
+      | Desc -> (
           if frame.index < 0 then (
-            cursor.stack <- rest;
-            next_cursor_child cursor)
+            cursor.stack <- frame.next;
+            load_next_cursor_leaf cursor)
           else
             let key = frame.keys.(frame.index) in
             let child_below_range =
@@ -1721,21 +1729,19 @@ and next_cursor_child cursor =
               | None -> false
             in
             if child_below_range then (
-              cursor.stack <- [];
-              None)
+              cursor.stack <- None;
+              cursor.leaf <- None)
             else
-              let child = cursor_child_at frame.children frame.index in
-              frame.index <- frame.index - 1;
-              Some child)
-
-and load_next_cursor_leaf cursor =
-  match next_cursor_child cursor with
-  | None -> cursor.leaf <- None
-  | Some child -> (
-      load_cursor_child cursor child;
-      match cursor.leaf with
-      | Some _ when cursor.leaf_len = 0 -> load_next_cursor_leaf cursor
-      | _ -> ())
+              let index = frame.index in
+              frame.index <- index - 1;
+              (match frame.children with
+              | Cursor_child_nodes children ->
+                  load_cursor_node cursor children.(index)
+              | Cursor_child_addresses addresses ->
+                  load_stored_cursor_child cursor addresses.(index));
+              match cursor.leaf with
+              | Some _ when cursor.leaf_len = 0 -> load_next_cursor_leaf cursor
+              | _ -> ()))
 
 let init_cursor cursor =
   if not cursor.initialized then (
@@ -1743,7 +1749,7 @@ let init_cursor cursor =
     load_cursor_child cursor cursor.root)
 
 let stop_cursor cursor =
-  cursor.stack <- [];
+  cursor.stack <- None;
   cursor.leaf <- None
 
 let cursor_seq storage cmp direction lower upper root =
@@ -1756,7 +1762,7 @@ let cursor_seq storage cmp direction lower upper root =
       upper;
       root;
       initialized = false;
-      stack = [];
+      stack = None;
       leaf = None;
       leaf_len = 0;
       leaf_index = 0;
@@ -1823,7 +1829,7 @@ let cursor_fold storage cmp direction lower upper root f init =
       upper;
       root;
       initialized = false;
-      stack = [];
+      stack = None;
       leaf = None;
       leaf_len = 0;
       leaf_index = 0;
