@@ -116,17 +116,18 @@ let cache_storage settings storage =
             address);
         restore_node =
           (fun address ->
-            match Hashtbl.find_opt cache address with
-            | Some entry ->
-                incr tick;
-                entry.strong_tick <- !tick;
-                Some entry.strong_node
-            | None -> (
-                match restore_uncached address with
-                | Some node ->
-                    insert address node;
-                    Some node
-                | None -> None));
+            if Hashtbl.mem cache address then begin
+              let entry = Hashtbl.find cache address in
+              incr tick;
+              entry.strong_tick <- !tick;
+              Some entry.strong_node
+            end
+            else
+              match restore_uncached address with
+              | Some node ->
+                  insert address node;
+                  Some node
+              | None -> None);
         accessed = storage.accessed;
       }
   | Weak ->
@@ -167,26 +168,27 @@ let cache_storage settings storage =
             address);
         restore_node =
           (fun address ->
-            match Hashtbl.find_opt cache address with
-            | Some entry -> (
-                match Platform_weak_slot.get entry.weak_slot with
-                | Some node ->
-                    incr tick;
-                    entry.weak_tick <- !tick;
-                    Some node
-                | None ->
-                    Hashtbl.remove cache address;
-                    (match restore_uncached address with
-                     | Some node ->
-                         insert address node;
-                         Some node
-                     | None -> None))
-            | None -> (
-                match restore_uncached address with
-                | Some node ->
-                    insert address node;
-                    Some node
-                | None -> None));
+            if Hashtbl.mem cache address then begin
+              let entry = Hashtbl.find cache address in
+              match Platform_weak_slot.get entry.weak_slot with
+              | Some node ->
+                  incr tick;
+                  entry.weak_tick <- !tick;
+                  Some node
+              | None ->
+                  Hashtbl.remove cache address;
+                  (match restore_uncached address with
+                   | Some node ->
+                       insert address node;
+                       Some node
+                   | None -> None)
+            end
+            else
+              match restore_uncached address with
+              | Some node ->
+                  insert address node;
+                  Some node
+              | None -> None);
         accessed = storage.accessed;
       }
 
