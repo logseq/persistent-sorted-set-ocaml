@@ -1101,12 +1101,19 @@ let of_sorted_array_by ?settings ?storage ?cmp values =
 
 let of_sorted_array values = of_sorted_array_by values
 
+(* Only the root may lose a level. Keeping its sole child below it
+   leaves that child without a sibling when the next removal rebalances. *)
+let rec collapse_root = function
+  | Tree (Node.Branch { children = [| child |]; _ }) -> collapse_root (Tree child)
+  | data -> data
+
 let remove value set =
   let equality_cmp = set.cmp in
   let key_cmp = set.cmp in
-  let decrement_count_cache set =
+  let finish_remove set =
     {
       set with
+      data = collapse_root set.data;
       count_cache = Option.map (fun count -> count - 1) set.count_cache;
     }
   in
@@ -1119,7 +1126,7 @@ let remove value set =
       with
       | Tree_edit_unchanged -> set
       | Tree_edit_changed changed ->
-          decrement_count_cache { set with data = data_of_changed_refs changed }
+          finish_remove { set with data = data_of_changed_refs changed }
       )
   | Tree root -> (
       match
@@ -1128,7 +1135,7 @@ let remove value set =
       with
       | Tree_edit_unchanged -> set
       | Tree_edit_changed changed ->
-          decrement_count_cache
+          finish_remove
             {
               set with
               data =

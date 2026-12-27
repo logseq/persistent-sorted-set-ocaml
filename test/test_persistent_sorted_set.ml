@@ -1558,6 +1558,42 @@ let test_storage_remove_preserves_unchanged_leaf_addresses () =
     (irange 0 49 @ irange 51 100)
     (to_list removed_stored)
 
+let test_remove_collapses_single_child_roots () =
+  let settings = { default_settings with branching_factor = 4 } in
+  let memory = Hashtbl.create 128 in
+  let storage =
+    {
+      store_node =
+        (fun ?address:_ node ->
+          let address = string_of_int (Hashtbl.length memory) in
+          Hashtbl.add memory address node;
+          address);
+      restore_node = (fun address -> Hashtbl.find_opt memory address);
+      accessed = ignore;
+    }
+  in
+  let initial = of_list_by ~settings ~storage (irange 0 63) in
+  let check_root set =
+    let address, _ = store set in
+    (match Hashtbl.find memory address with
+    | Branch (_, [| _ |]) -> failwith "root still has only one child"
+    | _ -> ());
+    Option.get (restore ~settings storage address)
+  in
+  let shrink reopen =
+    let rec loop n set =
+      let restored = check_root set in
+      assert_equal_list "remaining values after reopen" (irange n 63)
+        (to_list restored);
+      if n < 63 then loop (n + 1) (remove n (if reopen then restored else set))
+    in
+    loop 0 initial
+  in
+  shrink false;
+  shrink true;
+  assert_equal_list "original snapshot remains intact" (irange 0 63)
+    (to_list initial)
+
 let test_storage_remove_borrows_from_right_sibling () =
   let memory = Hashtbl.create 16 in
   let writes = ref 0 in
@@ -2613,6 +2649,7 @@ let () =
   test_restore_without_count_remains_compatible ();
   test_storage_uses_leaf_and_branch_nodes_for_large_sets ();
   test_storage_remove_preserves_unchanged_leaf_addresses ();
+  test_remove_collapses_single_child_roots ();
   test_storage_remove_borrows_from_right_sibling ();
   test_nested_storage_remove_borrows_branch_from_right_sibling ();
   test_storage_add_preserves_unchanged_leaf_addresses ();
