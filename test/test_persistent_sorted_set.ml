@@ -2718,6 +2718,45 @@ let test_add_sorted_array_and_add_array () =
        assert_equal_list "fold_range deferred" (irange 20 35) dfolded
    | None -> failwith "restore for iter_range failed")
 
+let test_slice_asymmetric_bound_comparator () =
+  let cmp_pair (k1, t1) (k2, t2) =
+    let c = Int.compare k1 k2 in
+    if c <> 0 then c else Int.compare t1 t2
+  in
+  let items = List.init 200 (fun i -> (i, 100)) in
+  let set =
+    of_list_by ~settings:{ default_settings with branching_factor = 4 }
+      ~cmp:cmp_pair items
+  in
+  (* Matches DataScript's find_active_datom_by_fact_in: only treats [right == bound]
+     as ignoring the secondary timestamp field, and tests the max element whose
+     stored timestamp (100) is smaller than the probe's timestamp (999999). *)
+  let bound = (199, 999_999) in
+  let asym_cmp left right =
+    if left == bound then failwith "slice comparator must pass (tree_key, bound)";
+    if right == bound then Int.compare (fst left) (fst right)
+    else cmp_pair left right
+  in
+  assert_equal_list "slice passes (tree_key, bound) on max element"
+    [ (199, 100) ] (slice ~from_:bound ~to_:bound ~cmp:asym_cmp set);
+  assert_equal_list "rslice passes (tree_key, bound) on max element"
+    [ (199, 100) ] (rslice ~from_:bound ~to_:bound ~cmp:asym_cmp set);
+  let iter_acc = ref [] in
+  Pss.iter_range ~from_:bound ~to_:bound ~cmp:asym_cmp
+    (fun x -> iter_acc := x :: !iter_acc) set;
+  assert_equal_list "iter_range passes (tree_key, bound)"
+    [ (199, 100) ] !iter_acc;
+  let fold_acc =
+    Pss.fold_range ~from_:bound ~to_:bound ~cmp:asym_cmp
+      (fun acc x -> x :: acc) [] set
+  in
+  assert_equal_list "fold_range passes (tree_key, bound)"
+    [ (199, 100) ] fold_acc;
+  assert_equal_list "slice_seq passes (tree_key, bound)"
+    [ (199, 100) ] (slice_seq ~from_:bound ~to_:bound ~cmp:asym_cmp set |> seq_to_list);
+  assert_equal_list "rslice_seq passes (tree_key, bound)"
+    [ (199, 100) ] (rslice_seq ~from_:bound ~to_:bound ~cmp:asym_cmp set |> seq_to_list)
+
 let () =
   test_show_node_tree_string ();
   test_store_preserves_memory_tree_shape ();
@@ -2781,4 +2820,5 @@ let () =
   test_restored_nested_add_reuses_unchanged_branch_addresses_lazily ();
   test_tree_slice_to_seq_seeks_lazily ();
   test_tree_slice_to_seq_does_not_recheck_bounds_per_value ();
-  test_add_sorted_array_and_add_array ()
+  test_add_sorted_array_and_add_array ();
+  test_slice_asymmetric_bound_comparator ()

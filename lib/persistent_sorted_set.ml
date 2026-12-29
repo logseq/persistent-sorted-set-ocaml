@@ -565,7 +565,7 @@ let find_child_index key_cmp value keys =
   while !low <= !high do
     let middle = (!low + !high) / 2 in
     let key = keys.(middle) in
-    if key_cmp value key <= 0 then (
+    if key_cmp key value >= 0 then (
       best := middle;
       high := middle - 1)
     else low := middle + 1
@@ -1760,7 +1760,7 @@ let first_index_for_lower cmp lower keys =
   | Some lower ->
       let length = Array.length keys in
       if length = 0 then None
-      else if cmp lower keys.(length - 1) > 0 then None
+      else if cmp keys.(length - 1) lower < 0 then None
       else Some (find_child_index cmp lower keys)
 
 let first_child_index_strict key_cmp value keys =
@@ -1778,7 +1778,7 @@ let first_child_index_strict key_cmp value keys =
   while !low <= !high do
     let middle = (!low + !high) lsr 1 in
     let key = keys.(middle) in
-    if key_cmp value key < 0 then (
+    if key_cmp key value > 0 then (
       best := middle;
       high := middle - 1)
     else low := middle + 1
@@ -1828,7 +1828,7 @@ let first_index_for_lower_int cmp from_ keys =
   | None -> if Array.length keys = 0 then -1 else 0
   | Some lower ->
       let length = Array.length keys in
-      if length = 0 || cmp lower keys.(length - 1) > 0 then -1
+      if length = 0 || cmp keys.(length - 1) lower < 0 then -1
       else find_child_index cmp lower keys
 
 let first_index_for_upper_int cmp upper keys =
