@@ -60,6 +60,8 @@ val seq_to_list : 'a seq -> 'a list
 val to_seq : 'a seq -> 'a Seq.t
 val seq_reverse : 'a seq -> 'a seq
 val fold_seq : ('acc -> 'a -> 'acc) -> 'acc -> 'a seq -> 'acc
+val iter_range : ?from_:'a -> ?to_:'a -> ?cmp:'a comparator -> ('a -> unit) -> 'a t -> unit
+val fold_range : ?from_:'a -> ?to_:'a -> ?cmp:'a comparator -> ('acc -> 'a -> 'acc) -> 'acc -> 'a t -> 'acc
 val slice : ?from_:'a -> ?to_:'a -> ?cmp:'a comparator -> 'a t -> 'a list
 val rslice : ?from_:'a -> ?to_:'a -> ?cmp:'a comparator -> 'a t -> 'a list
 val slice_seq : ?from_:'a -> ?to_:'a -> ?cmp:'a comparator -> 'a t -> 'a seq

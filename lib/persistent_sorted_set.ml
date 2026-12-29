@@ -1823,6 +1823,65 @@ let upper_bound_index_len cmp upper values length =
         done;
         !low - 1
 
+let first_index_for_lower_int cmp from_ keys =
+  match from_ with
+  | None -> if Array.length keys = 0 then -1 else 0
+  | Some lower ->
+      let length = Array.length keys in
+      if length = 0 || cmp lower keys.(length - 1) > 0 then -1
+      else find_child_index cmp lower keys
+
+let first_index_for_upper_int cmp upper keys =
+  let length = Array.length keys in
+  if length = 0 then -1
+  else
+    match upper with
+    | None -> length - 1
+    | Some upper -> first_child_index_strict cmp upper keys
+
+let rec iter_range_node_asc storage cmp from_ to_ f = function
+  | Node.Ref _ as node ->
+      iter_range_node_asc storage cmp from_ to_ f
+        (force_ref_node (storage_required storage) node)
+  | Node.Leaf { values; len; _ } ->
+      let start = lower_bound_index_len cmp from_ values len in
+      let stop = upper_bound_index_len cmp to_ values len in
+      for i = start to stop do
+        f values.(i)
+      done
+  | Node.Branch { keys; children; _ } ->
+      let start_idx = first_index_for_lower_int cmp from_ keys in
+      if start_idx >= 0 then (
+        let n = Array.length children in
+        let index = ref start_idx in
+        let done_ = ref false in
+        while !index < n && not !done_ do
+          let idx = !index in
+          let prev_gt_upper =
+            if idx = 0 then false
+            else
+              match to_ with
+              | Some upper -> cmp keys.(idx - 1) upper > 0
+              | None -> false
+          in
+          if prev_gt_upper then done_ := true
+          else (
+            let child_from =
+              if idx = start_idx then from_
+              else
+                match from_ with
+                | Some lower when idx > 0 && cmp keys.(idx - 1) lower >= 0 -> None
+                | _ -> from_
+            in
+            let child_to =
+              match to_ with
+              | Some upper when cmp keys.(idx) upper <= 0 -> None
+              | _ -> to_
+            in
+            iter_range_node_asc storage cmp child_from child_to f children.(idx);
+            incr index)
+        done)
+
 let rec fold_range_node_asc storage cmp from_ to_ f acc = function
   | Node.Ref _ as node ->
       fold_range_node_asc storage cmp from_ to_ f acc
@@ -1835,42 +1894,43 @@ let rec fold_range_node_asc storage cmp from_ to_ f acc = function
         acc := f !acc values.(i)
       done;
       !acc
-  | Node.Branch { keys; children; _ } -> (
-      match first_index_for_lower cmp from_ keys with
-      | None -> acc
-      | Some start_idx ->
-          let n = Array.length children in
-          let rec loop index acc =
-            if index >= n then acc
+  | Node.Branch { keys; children; _ } ->
+      let start_idx = first_index_for_lower_int cmp from_ keys in
+      if start_idx < 0 then acc
+      else (
+        let n = Array.length children in
+        let acc = ref acc in
+        let index = ref start_idx in
+        let done_ = ref false in
+        while !index < n && not !done_ do
+          let idx = !index in
+          let prev_gt_upper =
+            if idx = 0 then false
             else
-              let prev_gt_upper =
-                if index = 0 then false
-                else
-                  match to_ with
-                  | Some upper -> cmp keys.(index - 1) upper > 0
-                  | None -> false
-              in
-              if prev_gt_upper then acc
-              else
-                let child_from =
-                  if index = start_idx then from_
-                  else
-                    match from_ with
-                    | Some lower when index > 0 && cmp keys.(index - 1) lower >= 0 -> None
-                    | _ -> from_
-                in
-                let child_to =
-                  match to_ with
-                  | Some upper when cmp keys.(index) upper <= 0 -> None
-                  | _ -> to_
-                in
-                let acc =
-                  fold_range_node_asc storage cmp child_from child_to f acc
-                    children.(index)
-                in
-                loop (index + 1) acc
+              match to_ with
+              | Some upper -> cmp keys.(idx - 1) upper > 0
+              | None -> false
           in
-          loop start_idx acc)
+          if prev_gt_upper then done_ := true
+          else (
+            let child_from =
+              if idx = start_idx then from_
+              else
+                match from_ with
+                | Some lower when idx > 0 && cmp keys.(idx - 1) lower >= 0 -> None
+                | _ -> from_
+            in
+            let child_to =
+              match to_ with
+              | Some upper when cmp keys.(idx) upper <= 0 -> None
+              | _ -> to_
+            in
+            acc :=
+              fold_range_node_asc storage cmp child_from child_to f !acc
+                children.(idx);
+            incr index)
+        done;
+        !acc)
 
 let rec fold_range_node_desc storage cmp lower upper f acc = function
   | Node.Ref _ as node ->
@@ -1884,38 +1944,39 @@ let rec fold_range_node_desc storage cmp lower upper f acc = function
         acc := f !acc values.(i)
       done;
       !acc
-  | Node.Branch { keys; children; _ } -> (
-      match first_index_for_upper cmp upper keys with
-      | None -> acc
-      | Some start_idx ->
-          let rec loop index acc =
-            if index < 0 then acc
-            else
-              let key = keys.(index) in
-              let below_lower =
-                match lower with
-                | Some lo -> cmp key lo < 0
-                | None -> false
-              in
-              if below_lower then acc
-              else
-                let child_lower =
-                  match lower with
-                  | Some lo when index > 0 && cmp keys.(index - 1) lo >= 0 -> None
-                  | _ -> lower
-                in
-                let child_upper =
-                  match upper with
-                  | Some hi when cmp key hi <= 0 -> None
-                  | _ -> upper
-                in
-                let acc =
-                  fold_range_node_desc storage cmp child_lower child_upper f acc
-                    children.(index)
-                in
-                loop (index - 1) acc
+  | Node.Branch { keys; children; _ } ->
+      let start_idx = first_index_for_upper_int cmp upper keys in
+      if start_idx < 0 then acc
+      else (
+        let acc = ref acc in
+        let index = ref start_idx in
+        let done_ = ref false in
+        while !index >= 0 && not !done_ do
+          let idx = !index in
+          let key = keys.(idx) in
+          let below_lower =
+            match lower with
+            | Some lo -> cmp key lo < 0
+            | None -> false
           in
-          loop start_idx acc)
+          if below_lower then done_ := true
+          else (
+            let child_lower =
+              match lower with
+              | Some lo when idx > 0 && cmp keys.(idx - 1) lo >= 0 -> None
+              | _ -> lower
+            in
+            let child_upper =
+              match upper with
+              | Some hi when cmp key hi <= 0 -> None
+              | _ -> upper
+            in
+            acc :=
+              fold_range_node_desc storage cmp child_lower child_upper f !acc
+                children.(idx);
+            decr index)
+        done;
+        !acc)
 
 let slice_tree storage cmp from_ to_ root =
   List.rev
@@ -2196,6 +2257,26 @@ let cursor_fold storage cmp direction lower upper root f init =
                 loop (f acc value)))
   in
   loop init
+
+let iter_range ?from_ ?to_ ?cmp f (set : 'a t) =
+  let cmp = Option.value ~default:set.cmp cmp in
+  match set.data with
+  | Empty -> ()
+  | Tree root -> iter_range_node_asc set.set_storage cmp from_ to_ f root
+  | Deferred { address } ->
+      let storage = storage_required set.set_storage in
+      let root = node_of_stored_node storage address in
+      iter_range_node_asc set.set_storage cmp from_ to_ f root
+
+let fold_range ?from_ ?to_ ?cmp f init (set : 'a t) =
+  let cmp = Option.value ~default:set.cmp cmp in
+  match set.data with
+  | Empty -> init
+  | Tree root -> fold_range_node_asc set.set_storage cmp from_ to_ f init root
+  | Deferred { address } ->
+      let storage = storage_required set.set_storage in
+      let root = node_of_stored_node storage address in
+      fold_range_node_asc set.set_storage cmp from_ to_ f init root
 
 let slice ?from_ ?to_ ?cmp (set : 'a t) =
   let cmp = Option.value ~default:set.cmp cmp in

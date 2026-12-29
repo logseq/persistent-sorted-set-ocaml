@@ -2696,7 +2696,27 @@ let test_add_sorted_array_and_add_array () =
   in
   assert_equal_int "restored empty batch merge count" 5 (count filled);
   assert_equal_list "restored empty batch merge elements"
-    [ 10; 20; 30; 40; 50 ] (to_list filled)
+    [ 10; 20; 30; 40; 50 ] (to_list filled);
+  (* iter_range and fold_range parity on pure and deferred trees *)
+  let acc = ref [] in
+  Pss.iter_range ~from_:15 ~to_:45 (fun x -> acc := x :: !acc) updated;
+  assert_equal_list "iter_range pure" (irange 15 45) (List.rev !acc);
+  let folded =
+    Pss.fold_range ~from_:15 ~to_:45 (fun a x -> x :: a) [] updated
+    |> List.rev
+  in
+  assert_equal_list "fold_range pure" (irange 15 45) folded;
+  (match restore ~settings:small_settings ~cmp:compare storage next_addr with
+   | Some deferred ->
+       let dacc = ref [] in
+       Pss.iter_range ~from_:20 ~to_:35 (fun x -> dacc := x :: !dacc) deferred;
+       assert_equal_list "iter_range deferred" (irange 20 35) (List.rev !dacc);
+       let dfolded =
+         Pss.fold_range ~from_:20 ~to_:35 (fun a x -> x :: a) [] deferred
+         |> List.rev
+       in
+       assert_equal_list "fold_range deferred" (irange 20 35) dfolded
+   | None -> failwith "restore for iter_range failed")
 
 let () =
   test_show_node_tree_string ();
