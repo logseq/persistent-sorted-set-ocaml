@@ -46,6 +46,8 @@ val of_sorted_array_by :
   'a t
 
 val add : 'a -> 'a t -> 'a t
+val add_sorted_array : 'a array -> 'a t -> 'a t
+val add_array : 'a array -> 'a t -> 'a t
 val remove : 'a -> 'a t -> 'a t
 val mem : 'a -> 'a t -> bool
 val count : 'a t -> int

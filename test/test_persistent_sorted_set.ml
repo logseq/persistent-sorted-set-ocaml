@@ -2610,6 +2610,94 @@ let test_tree_slice_to_seq_does_not_recheck_bounds_per_value () =
        value: %d comparisons"
       !comparisons
 
+let test_add_sorted_array_and_add_array () =
+  (* empty set bulk build *)
+  let s0 = Pss.add_sorted_array [| 1; 2; 2; 4; 6; 6; 9 |] (empty ()) |> validate_set in
+  assert_equal_list "add_sorted_array on empty deduplicates"
+    [ 1; 2; 4; 6; 9 ] (to_list s0);
+  assert_equal_int "add_sorted_array count on empty" 5 (count s0);
+  (* merging into existing tree preserves old snapshot and invariants *)
+  let s1 = Pss.add_sorted_array [| 0; 2; 3; 5; 9; 10 |] s0 |> validate_set in
+  assert_equal_list "add_sorted_array preserves prior snapshot"
+    [ 1; 2; 4; 6; 9 ] (to_list s0);
+  assert_equal_list "add_sorted_array merges without duplicates"
+    [ 0; 1; 2; 3; 4; 5; 6; 9; 10 ] (to_list s1);
+  assert_equal_int "add_sorted_array updates count" 9 (count s1);
+  (* large batch merge into small multi-level tree with small branching factor *)
+  let small_settings = { default_settings with branching_factor = 4 } in
+  let base =
+    of_list_by ~settings:small_settings ~cmp:compare
+      (List.init 25 (fun i -> i * 10))
+  in
+  let batch = Array.init 500 (fun i -> i) in
+  let merged = Pss.add_sorted_array batch base |> validate_set in
+  assert_equal_int "large batch merge count" 500 (count merged);
+  assert_equal_list "large batch merge elements" (irange 0 499) (to_list merged);
+  (* unsorted add_array with duplicates *)
+  let unsorted = [| 42; 7; 19; 7; 100; 0; 42; 3 |] in
+  let s_arr = Pss.add_array unsorted (empty ()) |> validate_set in
+  assert_equal_list "add_array sorts and deduplicates"
+    [ 0; 3; 7; 19; 42; 100 ] (to_list s_arr);
+  (* storage-backed deferred restore + batch merge + store roundtrip *)
+  let memory = Hashtbl.create 64 in
+  let next_addr = ref 0 in
+  let storage =
+    {
+      store_node =
+        (fun ?address node ->
+          let addr =
+            match address with
+            | Some addr -> addr
+            | None ->
+                incr next_addr;
+                string_of_int !next_addr
+          in
+          Hashtbl.replace memory addr node;
+          addr);
+      restore_node = (fun addr -> Hashtbl.find_opt memory addr);
+      accessed = (fun _ -> ());
+    }
+  in
+  let stored_base =
+    of_list_by ~settings:small_settings ~storage ~cmp:compare (irange 0 60)
+  in
+  let root_addr, _ = store stored_base in
+  let restored =
+    match Pss.restore ~count:61 ~settings:small_settings ~cmp:compare storage root_addr with
+    | Some s -> s
+    | None -> failwith "restore failed"
+  in
+  let updated =
+    Pss.add_sorted_array (Array.init 100 (fun i -> i + 30)) restored
+    |> validate_set
+  in
+  assert_equal_int "restored batch merge count" 130 (count updated);
+  assert_equal_list "restored batch merge elements" (irange 0 129) (to_list updated);
+  let next_addr, _ = store updated in
+  (match restore ~settings:small_settings ~cmp:compare storage next_addr with
+   | Some reopened ->
+       let reopened = validate_set reopened in
+       assert_equal_list "reopened batch merge elements" (irange 0 129) (to_list reopened)
+   | None -> failwith "reopen after batch merge failed");
+  (* add_sorted_array onto a restored empty leaf root *)
+  let empty_stored = Pss.empty_by ~settings:small_settings ~storage ~cmp:compare () in
+  let empty_addr, _ = store empty_stored in
+  let empty_restored =
+    match
+      Pss.restore ~count:0 ~settings:small_settings ~cmp:compare storage
+        empty_addr
+    with
+    | Some s -> s
+    | None -> failwith "restore empty failed"
+  in
+  let filled =
+    Pss.add_sorted_array [| 10; 20; 30; 40; 50 |] empty_restored
+    |> validate_set
+  in
+  assert_equal_int "restored empty batch merge count" 5 (count filled);
+  assert_equal_list "restored empty batch merge elements"
+    [ 10; 20; 30; 40; 50 ] (to_list filled)
+
 let () =
   test_show_node_tree_string ();
   test_store_preserves_memory_tree_shape ();
@@ -2672,4 +2760,5 @@ let () =
   test_restored_nested_remove_reuses_unchanged_branch_addresses_lazily ();
   test_restored_nested_add_reuses_unchanged_branch_addresses_lazily ();
   test_tree_slice_to_seq_seeks_lazily ();
-  test_tree_slice_to_seq_does_not_recheck_bounds_per_value ()
+  test_tree_slice_to_seq_does_not_recheck_bounds_per_value ();
+  test_add_sorted_array_and_add_array ()
