@@ -46,6 +46,7 @@ type 'a seq_source =
 
 type 'a seq = {
   set_cmp : 'a comparator;
+  slice_bounds : ('a comparator * 'a option * 'a option) option;
   direction : direction;
   source : 'a seq_source;
   lower : 'a option;
@@ -2307,48 +2308,59 @@ let seq_source_of_set set =
   | Deferred { address } ->
       Seq_deferred { storage = storage_required set.set_storage; address }
 
-let seq (set : 'a t) =
-  {
-    set_cmp = set.cmp;
-    direction = Asc;
-    source = seq_source_of_set set;
-    lower = None;
-    upper = None;
-  }
+let make_seq direction lower upper cmp (set : 'a t) =
+  let source = seq_source_of_set set and set_cmp = set.cmp in
+  match cmp with
+  | None -> { set_cmp; source; direction; lower; upper; slice_bounds = None }
+  | Some cmp ->
+      { set_cmp; source; direction; lower = None; upper = None;
+        slice_bounds = Some (cmp, lower, upper) }
 
-let rseq (set : 'a t) =
-  {
-    set_cmp = set.cmp;
-    direction = Desc;
-    source = seq_source_of_set set;
-    lower = None;
-    upper = None;
-  }
+let seq set = make_seq Asc None None None set
+let rseq set = make_seq Desc None None None set
+
+(* Slice bounds may be probes that only make sense on the right of the
+   slice comparator. Seek keys use the set order. Intersect the two ranges
+   on stored keys so seeking does not have to load the first leaf. *)
+let scan_bounds seq =
+  match seq.slice_bounds, seq.lower, seq.upper with
+  | None, _, _ -> seq.set_cmp, seq.lower, seq.upper
+  | Some bounds, None, None -> bounds
+  | Some (cmp, from_, to_), lower, upper ->
+      let compare_to_range value _ =
+        if not (lower_ok cmp from_ value && lower_ok seq.set_cmp lower value) then -1
+        else if not (upper_ok cmp to_ value && upper_ok seq.set_cmp upper value) then 1
+        else 0
+      in
+      let bound a b = match a with Some _ -> a | None -> b in
+      compare_to_range, bound lower from_, bound upper to_
 
 let seq_to_list (seq : 'a seq) =
+  let cmp, lower, upper = scan_bounds seq in
   match (seq.source, seq.direction) with
   | Seq_empty, (Asc | Desc) -> []
   | Seq_tree { storage; root }, Asc ->
-      slice_tree storage seq.set_cmp seq.lower seq.upper root
+      slice_tree storage cmp lower upper root
   | Seq_tree { storage; root }, Desc ->
-      reverse_slice_tree storage seq.set_cmp seq.upper seq.lower root
+      reverse_slice_tree storage cmp upper lower root
   | Seq_deferred { storage; address }, Asc ->
-      slice_deferred storage seq.set_cmp seq.lower seq.upper address
+      slice_deferred storage cmp lower upper address
   | Seq_deferred { storage; address }, Desc ->
-      reverse_slice_deferred storage seq.set_cmp seq.upper seq.lower address
+      reverse_slice_deferred storage cmp upper lower address
 
 let to_seq (seq : 'a seq) =
+  let cmp, lower, upper = scan_bounds seq in
   match (seq.source, seq.direction) with
   | Seq_empty, (Asc | Desc) -> Seq.empty
   | Seq_tree { storage; root }, Asc ->
-      cursor_seq storage seq.set_cmp Asc seq.lower seq.upper (Cursor_node root)
+      cursor_seq storage cmp Asc lower upper (Cursor_node root)
   | Seq_tree { storage; root }, Desc ->
-      cursor_seq storage seq.set_cmp Desc seq.lower seq.upper (Cursor_node root)
+      cursor_seq storage cmp Desc lower upper (Cursor_node root)
   | Seq_deferred { storage; address }, Asc ->
-      cursor_seq (Some storage) seq.set_cmp Asc seq.lower seq.upper
+      cursor_seq (Some storage) cmp Asc lower upper
         (Cursor_address address)
   | Seq_deferred { storage; address }, Desc ->
-      cursor_seq (Some storage) seq.set_cmp Desc seq.lower seq.upper
+      cursor_seq (Some storage) cmp Desc lower upper
         (Cursor_address address)
 
 let seq_reverse (seq : 'a seq) =
@@ -2356,38 +2368,22 @@ let seq_reverse (seq : 'a seq) =
   { seq with direction }
 
 let fold_seq f init (seq : 'a seq) =
+  let cmp, lower, upper = scan_bounds seq in
   match (seq.source, seq.direction) with
   | Seq_empty, (Asc | Desc) -> init
   | Seq_tree { storage; root }, Asc ->
-      fold_range_node_asc storage seq.set_cmp seq.lower seq.upper f init root
+      fold_range_node_asc storage cmp lower upper f init root
   | Seq_tree { storage; root }, Desc ->
-      fold_range_node_desc storage seq.set_cmp seq.lower seq.upper f init root
+      fold_range_node_desc storage cmp lower upper f init root
   | Seq_deferred { storage; address }, Asc ->
-      cursor_fold (Some storage) seq.set_cmp Asc seq.lower seq.upper
+      cursor_fold (Some storage) cmp Asc lower upper
         (Cursor_address address) f init
   | Seq_deferred { storage; address }, Desc ->
-      cursor_fold (Some storage) seq.set_cmp Desc seq.lower seq.upper
+      cursor_fold (Some storage) cmp Desc lower upper
         (Cursor_address address) f init
 
-let slice_seq ?from_ ?to_ ?cmp (set : 'a t) =
-  let set_cmp = Option.value ~default:set.cmp cmp |> normalize_cmp in
-  {
-    set_cmp;
-    direction = Asc;
-    source = seq_source_of_set set;
-    lower = from_;
-    upper = to_;
-  }
-
-let rslice_seq ?from_ ?to_ ?cmp (set : 'a t) =
-  let set_cmp = Option.value ~default:set.cmp cmp |> normalize_cmp in
-  {
-    set_cmp;
-    direction = Desc;
-    source = seq_source_of_set set;
-    lower = to_;
-    upper = from_;
-  }
+let slice_seq ?from_ ?to_ ?cmp set = make_seq Asc from_ to_ cmp set
+let rslice_seq ?from_ ?to_ ?cmp set = make_seq Desc to_ from_ cmp set
 
 let max_bound cmp left right =
   match (left, right) with

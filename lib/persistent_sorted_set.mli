@@ -71,6 +71,9 @@ val rslice : ?from_:'a -> ?to_:'a -> ?cmp:'a comparator -> 'a t -> 'a list
 val slice_seq : ?from_:'a -> ?to_:'a -> ?cmp:'a comparator -> 'a t -> 'a seq
 val rslice_seq : ?from_:'a -> ?to_:'a -> ?cmp:'a comparator -> 'a t -> 'a seq
 val seek : 'a -> 'a seq -> 'a seq
+(** Advance in the current direction using the set's comparator. A custom
+    slice comparator continues to constrain the original slice bounds. *)
+
 val store : 'a t -> string * 'a t
 
 val restore :

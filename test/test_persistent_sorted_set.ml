@@ -2729,6 +2729,52 @@ let test_add_sorted_array_and_add_array () =
        assert_equal_list "fold_range deferred" (irange 20 35) dfolded
    | None -> failwith "restore for iter_range failed")
 
+let test_seek_with_slice_comparator () =
+  let lo = (1, 999) and hi = (2, 999) in
+  let prefix left right =
+    if left == lo || left == hi then failwith "slice bound on the left";
+    Int.compare (fst left) (fst right)
+  in
+  let items = [ (0, 0); (1, 10); (1, 20); (2, 10); (2, 20); (3, 10) ] in
+  let check label expected sequence =
+    assert_equal_list label expected (seq_to_list sequence);
+    assert_equal_list label expected (List.of_seq (to_seq sequence));
+    assert_equal_list label (List.rev expected)
+      (fold_seq (fun acc value -> value :: acc) [] sequence)
+  in
+  let test set =
+    let asc = slice_seq ~from_:lo ~to_:hi ~cmp:prefix set in
+    let desc = rslice_seq ~from_:hi ~to_:lo ~cmp:prefix set in
+    check "seek compares full keys inside a prefix" [ (1, 20); (2, 10); (2, 20) ]
+      (seek (1, 15) asc);
+    check "seek keeps the lower prefix" [ (1, 10); (1, 20); (2, 10); (2, 20) ]
+      (seek (0, 0) asc);
+    check "reverse seek keeps the lower prefix" [ (2, 10); (1, 20); (1, 10) ]
+      (seek (2, 15) desc);
+    check "opposite seeks intersect" [ (2, 10); (1, 20) ]
+      (asc |> seek (1, 15) |> seq_reverse |> seek (2, 15));
+    check "seeks cannot reopen a slice" []
+      (asc |> seek (3, 10) |> seek (1, 10))
+  in
+  let settings = { default_settings with branching_factor = 2 } in
+  test (of_list_by ~settings ~cmp:compare items);
+  let memory = Hashtbl.create 16 and reads = ref 0 in
+  let storage =
+    { store_node = (fun ?address:_ node ->
+        let id = string_of_int (Hashtbl.length memory) in
+        Hashtbl.add memory id node;
+        id)
+    ; restore_node = (fun id -> incr reads; Hashtbl.find_opt memory id)
+    ; accessed = ignore
+    }
+  in
+  let root, _ = store (of_list_by ~settings ~storage ~cmp:compare items) in
+  let restored = Option.get (restore ~settings ~cmp:compare storage root) in
+  let sequence = slice_seq ~from_:lo ~to_:hi ~cmp:prefix restored |> seek (2, 10) in
+  assert_equal_int "seek stays lazy" 0 !reads;
+  check "seek restored prefix" [ (2, 10); (2, 20) ] sequence;
+  test restored
+
 let test_slice_asymmetric_bound_comparator () =
   let cmp_pair (k1, t1) (k2, t2) =
     let c = Int.compare k1 k2 in
@@ -2840,4 +2886,5 @@ let () =
   test_tree_slice_to_seq_seeks_lazily ();
   test_tree_slice_to_seq_does_not_recheck_bounds_per_value ();
   test_add_sorted_array_and_add_array ();
+  test_seek_with_slice_comparator ();
   test_slice_asymmetric_bound_comparator ()
