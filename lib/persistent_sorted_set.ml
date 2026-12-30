@@ -1402,7 +1402,7 @@ let rec collapse_root = function
   | Tree (Node.Branch { children = [| child |]; _ }) -> collapse_root (Tree child)
   | data -> data
 
-let remove value set =
+let remove_by ~cmp value set =
   let finish_remove set =
     {
       set with
@@ -1414,7 +1414,7 @@ let remove value set =
   | Deferred { address } -> (
       let storage = storage_required set.set_storage in
       match
-        remove_from_address storage set.set_settings set.cmp value address
+        remove_from_address storage set.set_settings cmp value address
       with
       | Tree_edit_unchanged -> set
       | edit ->
@@ -1422,13 +1422,15 @@ let remove value set =
             { set with data = data_of_tree_edit set.set_settings edit })
   | Tree root -> (
       match
-        remove_from_node set.set_storage set.set_settings set.cmp value root
+        remove_from_node set.set_storage set.set_settings cmp value root
       with
       | Tree_edit_unchanged -> set
       | edit ->
           finish_remove
             { set with data = data_of_tree_edit set.set_settings edit })
   | Empty -> set
+
+let remove value set = remove_by ~cmp:set.cmp value set
 
 type 'a invariant_info = {
   min_key : 'a option;

@@ -49,6 +49,11 @@ val add : 'a -> 'a t -> 'a t
 val add_sorted_array : 'a array -> 'a t -> 'a t
 val add_array : 'a array -> 'a t -> 'a t
 val remove : 'a -> 'a t -> 'a t
+val remove_by : cmp:'a comparator -> 'a -> 'a t -> 'a t
+(** Use a search comparator for this removal only. Comparing stored keys
+    against the target must be monotone in physical order, with exactly
+    one zero for a present target. The returned set retains its comparator. *)
+
 val mem : 'a -> 'a t -> bool
 val known_count : 'a t -> int option
 (** The exact size when available without reading storage. Restoring without
