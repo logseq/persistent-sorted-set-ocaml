@@ -760,6 +760,14 @@ let test_reclaimable_ref_types_release_restored_nodes_after_gc () =
   check Weak "weak"
 
 let test_settings_validate_branching_factor () =
+  let settings = { default_settings with branching_factor = max_int } in
+  let check set =
+    assert_equal_int "maximum branching factor count" 2 (count set);
+    assert_equal_list "maximum branching factor values" [ 1; 2 ] (to_list set)
+  in
+  check (of_list_by ~settings [ 2; 1 ]);
+  check (of_sorted_array_by ~settings [| 1; 2 |]);
+  check (add_sorted_array [| 1; 2 |] (empty_by ~settings ()));
   assert_raises_invalid_arg "empty_by rejects branching factors below two"
     (fun () ->
       ignore
@@ -1401,6 +1409,7 @@ let test_restore_known_count_is_lazy_and_tracks_edits () =
     count_restore_fixture (List.init 4096 Fun.id)
   in
   let restored = Option.get (Pss.restore ~count:4096 ~settings storage root) in
+  if known_count restored <> Some 4096 then failwith "expected the supplied count";
   assert_equal_int "known-count restore is lazy" 0 !reads;
   List.iter
     (fun _ ->
@@ -1409,6 +1418,7 @@ let test_restore_known_count_is_lazy_and_tracks_edits () =
     [ 1; 2 ];
   let added = Pss.add 4096 restored in
   let after_edit = !reads in
+  if known_count added <> Some 4097 then failwith "unexpected count after insertion";
   assert_equal_int "cached add count" 4097 (Pss.count added);
   assert_equal_int "count after add does not read nodes" after_edit !reads;
   let duplicate = Pss.add 4096 added in
@@ -1443,6 +1453,7 @@ let test_restore_without_count_remains_compatible () =
     count_restore_fixture (List.init 100 Fun.id)
   in
   let restored = Option.get (Pss.restore ~settings storage root) in
+  if known_count restored <> None then failwith "unexpected count without metadata";
   assert_equal_int "legacy restore remains lazy" 0 !reads;
   assert_equal_int "legacy restore computes actual count" 100
     (Pss.count restored);
@@ -2610,6 +2621,207 @@ let test_tree_slice_to_seq_does_not_recheck_bounds_per_value () =
        value: %d comparisons"
       !comparisons
 
+let test_add_sorted_array_and_add_array () =
+  (* empty set bulk build *)
+  let s0 = Pss.add_sorted_array [| 1; 2; 2; 4; 6; 6; 9 |] (empty ()) |> validate_set in
+  assert_equal_list "add_sorted_array on empty deduplicates"
+    [ 1; 2; 4; 6; 9 ] (to_list s0);
+  assert_equal_int "add_sorted_array count on empty" 5 (count s0);
+  (* merging into existing tree preserves old snapshot and invariants *)
+  let s1 = Pss.add_sorted_array [| 0; 2; 3; 5; 9; 10 |] s0 |> validate_set in
+  assert_equal_list "add_sorted_array preserves prior snapshot"
+    [ 1; 2; 4; 6; 9 ] (to_list s0);
+  assert_equal_list "add_sorted_array merges without duplicates"
+    [ 0; 1; 2; 3; 4; 5; 6; 9; 10 ] (to_list s1);
+  assert_equal_int "add_sorted_array updates count" 9 (count s1);
+  (* large batch merge into small multi-level tree with small branching factor *)
+  let small_settings = { default_settings with branching_factor = 4 } in
+  let base =
+    of_list_by ~settings:small_settings ~cmp:compare
+      (List.init 25 (fun i -> i * 10))
+  in
+  let batch = Array.init 500 (fun i -> i) in
+  let merged = Pss.add_sorted_array batch base |> validate_set in
+  assert_equal_int "large batch merge count" 500 (count merged);
+  assert_equal_list "large batch merge elements" (irange 0 499) (to_list merged);
+  (* unsorted add_array with duplicates *)
+  let unsorted = [| 42; 7; 19; 7; 100; 0; 42; 3 |] in
+  let s_arr = Pss.add_array unsorted (empty ()) |> validate_set in
+  assert_equal_list "add_array sorts and deduplicates"
+    [ 0; 3; 7; 19; 42; 100 ] (to_list s_arr);
+  (* storage-backed deferred restore + batch merge + store roundtrip *)
+  let memory = Hashtbl.create 64 in
+  let next_addr = ref 0 in
+  let storage =
+    {
+      store_node =
+        (fun ?address node ->
+          let addr =
+            match address with
+            | Some addr -> addr
+            | None ->
+                incr next_addr;
+                string_of_int !next_addr
+          in
+          Hashtbl.replace memory addr node;
+          addr);
+      restore_node = (fun addr -> Hashtbl.find_opt memory addr);
+      accessed = (fun _ -> ());
+    }
+  in
+  let stored_base =
+    of_list_by ~settings:small_settings ~storage ~cmp:compare (irange 0 60)
+  in
+  let root_addr, _ = store stored_base in
+  let restored =
+    match Pss.restore ~count:61 ~settings:small_settings ~cmp:compare storage root_addr with
+    | Some s -> s
+    | None -> failwith "restore failed"
+  in
+  let updated =
+    Pss.add_sorted_array (Array.init 100 (fun i -> i + 30)) restored
+    |> validate_set
+  in
+  assert_equal_int "restored batch merge count" 130 (count updated);
+  assert_equal_list "restored batch merge elements" (irange 0 129) (to_list updated);
+  let next_addr, _ = store updated in
+  (match restore ~settings:small_settings ~cmp:compare storage next_addr with
+   | Some reopened ->
+       let reopened = validate_set reopened in
+       assert_equal_list "reopened batch merge elements" (irange 0 129) (to_list reopened)
+   | None -> failwith "reopen after batch merge failed");
+  (* add_sorted_array onto a restored empty leaf root *)
+  let empty_stored = Pss.empty_by ~settings:small_settings ~storage ~cmp:compare () in
+  let empty_addr, _ = store empty_stored in
+  let empty_restored =
+    match
+      Pss.restore ~count:0 ~settings:small_settings ~cmp:compare storage
+        empty_addr
+    with
+    | Some s -> s
+    | None -> failwith "restore empty failed"
+  in
+  let filled =
+    Pss.add_sorted_array [| 10; 20; 30; 40; 50 |] empty_restored
+    |> validate_set
+  in
+  assert_equal_int "restored empty batch merge count" 5 (count filled);
+  assert_equal_list "restored empty batch merge elements"
+    [ 10; 20; 30; 40; 50 ] (to_list filled);
+  (* iter_range and fold_range parity on pure and deferred trees *)
+  let acc = ref [] in
+  Pss.iter_range ~from_:15 ~to_:45 (fun x -> acc := x :: !acc) updated;
+  assert_equal_list "iter_range pure" (irange 15 45) (List.rev !acc);
+  let folded =
+    Pss.fold_range ~from_:15 ~to_:45 (fun a x -> x :: a) [] updated
+    |> List.rev
+  in
+  assert_equal_list "fold_range pure" (irange 15 45) folded;
+  (match restore ~settings:small_settings ~cmp:compare storage next_addr with
+   | Some deferred ->
+       let dacc = ref [] in
+       Pss.iter_range ~from_:20 ~to_:35 (fun x -> dacc := x :: !dacc) deferred;
+       assert_equal_list "iter_range deferred" (irange 20 35) (List.rev !dacc);
+       let dfolded =
+         Pss.fold_range ~from_:20 ~to_:35 (fun a x -> x :: a) [] deferred
+         |> List.rev
+       in
+       assert_equal_list "fold_range deferred" (irange 20 35) dfolded
+   | None -> failwith "restore for iter_range failed")
+
+let test_seek_with_slice_comparator () =
+  let lo = (1, 999) and hi = (2, 999) in
+  let prefix left right =
+    if left == lo || left == hi then failwith "slice bound on the left";
+    Int.compare (fst left) (fst right)
+  in
+  let items = [ (0, 0); (1, 10); (1, 20); (2, 10); (2, 20); (3, 10) ] in
+  let check label expected sequence =
+    assert_equal_list label expected (seq_to_list sequence);
+    assert_equal_list label expected (List.of_seq (to_seq sequence));
+    assert_equal_list label (List.rev expected)
+      (fold_seq (fun acc value -> value :: acc) [] sequence)
+  in
+  let test set =
+    let asc = slice_seq ~from_:lo ~to_:hi ~cmp:prefix set in
+    let desc = rslice_seq ~from_:hi ~to_:lo ~cmp:prefix set in
+    check "seek compares full keys inside a prefix" [ (1, 20); (2, 10); (2, 20) ]
+      (seek (1, 15) asc);
+    check "seek keeps the lower prefix" [ (1, 10); (1, 20); (2, 10); (2, 20) ]
+      (seek (0, 0) asc);
+    check "reverse seek keeps the lower prefix" [ (2, 10); (1, 20); (1, 10) ]
+      (seek (2, 15) desc);
+    check "opposite seeks intersect" [ (2, 10); (1, 20) ]
+      (asc |> seek (1, 15) |> seq_reverse |> seek (2, 15));
+    check "seeks cannot reopen a slice" []
+      (asc |> seek (3, 10) |> seek (1, 10))
+  in
+  let settings = { default_settings with branching_factor = 2 } in
+  test (of_list_by ~settings ~cmp:compare items);
+  let memory = Hashtbl.create 16 and reads = ref 0 in
+  let storage =
+    { store_node = (fun ?address:_ node ->
+        let id = string_of_int (Hashtbl.length memory) in
+        Hashtbl.add memory id node;
+        id)
+    ; restore_node = (fun id -> incr reads; Hashtbl.find_opt memory id)
+    ; accessed = ignore
+    }
+  in
+  let root, _ = store (of_list_by ~settings ~storage ~cmp:compare items) in
+  let restored = Option.get (restore ~settings ~cmp:compare storage root) in
+  let sequence = slice_seq ~from_:lo ~to_:hi ~cmp:prefix restored |> seek (2, 10) in
+  assert_equal_int "seek stays lazy" 0 !reads;
+  check "seek restored prefix" [ (2, 10); (2, 20) ] sequence;
+  test restored
+
+let test_slice_asymmetric_bound_comparator () =
+  let cmp_pair (k1, t1) (k2, t2) =
+    let c = Int.compare k1 k2 in
+    if c <> 0 then c else Int.compare t1 t2
+  in
+  let items = List.init 200 (fun i -> (i, 100)) in
+  let set =
+    of_list_by ~settings:{ default_settings with branching_factor = 4 }
+      ~cmp:cmp_pair items
+  in
+  (* Matches DataScript's find_active_datom_by_fact_in: only treats [right == bound]
+     as ignoring the secondary timestamp field, and tests the max element whose
+     stored timestamp (100) is smaller than the probe's timestamp (999999). *)
+  let bound = (199, 999_999) in
+  let asym_cmp left right =
+    if left == bound then failwith "slice comparator must pass (tree_key, bound)";
+    if right == bound then Int.compare (fst left) (fst right)
+    else cmp_pair left right
+  in
+  assert_equal_list "slice passes (tree_key, bound) on max element"
+    [ (199, 100) ] (slice ~from_:bound ~to_:bound ~cmp:asym_cmp set);
+  assert_equal_list "rslice passes (tree_key, bound) on max element"
+    [ (199, 100) ] (rslice ~from_:bound ~to_:bound ~cmp:asym_cmp set);
+  let iter_acc = ref [] in
+  Pss.iter_range ~from_:bound ~to_:bound ~cmp:asym_cmp
+    (fun x -> iter_acc := x :: !iter_acc) set;
+  assert_equal_list "iter_range passes (tree_key, bound)"
+    [ (199, 100) ] !iter_acc;
+  let fold_acc =
+    Pss.fold_range ~from_:bound ~to_:bound ~cmp:asym_cmp
+      (fun acc x -> x :: acc) [] set
+  in
+  assert_equal_list "fold_range passes (tree_key, bound)"
+    [ (199, 100) ] fold_acc;
+  List.iter
+    (fun seq ->
+      assert_equal_list "cursor passes (tree_key, bound)" [ (199, 100) ]
+        (to_seq seq |> List.of_seq);
+      assert_equal_list "fold_seq passes (tree_key, bound)" [ (199, 100) ]
+        (fold_seq (fun acc x -> x :: acc) [] seq))
+    [ slice_seq ~from_:bound ~to_:bound ~cmp:asym_cmp set;
+      rslice_seq ~from_:bound ~to_:bound ~cmp:asym_cmp set ];
+  assert_equal_list "slice_seq passes (tree_key, bound)"
+    [ (199, 100) ] (slice_seq ~from_:bound ~to_:bound ~cmp:asym_cmp set |> seq_to_list);
+  assert_equal_list "rslice_seq passes (tree_key, bound)"
+    [ (199, 100) ] (rslice_seq ~from_:bound ~to_:bound ~cmp:asym_cmp set |> seq_to_list)
+
 let () =
   test_show_node_tree_string ();
   test_store_preserves_memory_tree_shape ();
@@ -2672,4 +2884,7 @@ let () =
   test_restored_nested_remove_reuses_unchanged_branch_addresses_lazily ();
   test_restored_nested_add_reuses_unchanged_branch_addresses_lazily ();
   test_tree_slice_to_seq_seeks_lazily ();
-  test_tree_slice_to_seq_does_not_recheck_bounds_per_value ()
+  test_tree_slice_to_seq_does_not_recheck_bounds_per_value ();
+  test_add_sorted_array_and_add_array ();
+  test_seek_with_slice_comparator ();
+  test_slice_asymmetric_bound_comparator ()

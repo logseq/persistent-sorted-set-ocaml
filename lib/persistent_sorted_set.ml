@@ -46,6 +46,7 @@ type 'a seq_source =
 
 type 'a seq = {
   set_cmp : 'a comparator;
+  slice_bounds : ('a comparator * 'a option * 'a option) option;
   direction : direction;
   source : 'a seq_source;
   lower : 'a option;
@@ -337,19 +338,6 @@ let node_branch_of_refs refs =
       dirty = true;
     }
 
-let node_leaf_refs_of_chunks chunks =
-  chunks
-  |> List.map (fun chunk ->
-      let values = Array.of_list chunk in
-      ( values.(Array.length values - 1),
-        Node.Leaf
-          {
-            values;
-            len = Array.length values;
-            address = None;
-            dirty = true;
-          } ))
-
 let rec node_of_refs settings = function
   | [] -> None
   | [ (_, node) ] -> Some node
@@ -359,22 +347,59 @@ let rec node_of_refs settings = function
       |> List.map (fun refs -> (node_ref_key refs, node_branch_of_refs refs))
       |> node_of_refs settings
 
-let data_of_sorted_values settings values =
-  match
-    values
-    |> chunks settings.branching_factor
-    |> node_leaf_refs_of_chunks |> node_of_refs settings
-  with
-  | None -> Empty
-  | Some root -> Tree root
+let ceil_div_positive n divisor = 1 + ((n - 1) / divisor)
 
-let data_of_changed_refs = function
-  | [] -> Empty
-  | [ (_, root) ] -> Tree root
-  | children -> Tree (node_branch_of_refs children)
+let data_of_distinct_sorted_array settings values len =
+  if len = 0 then Empty
+  else
+    let bf = settings.branching_factor in
+    let leaf_count = ceil_div_positive len bf in
+    let keys = Array.make leaf_count values.(0) in
+    let first_leaf =
+      let first_len = min bf len in
+      let arr = Array.sub values 0 first_len in
+      Node.Leaf { values = arr; len = first_len; address = None; dirty = true }
+    in
+    let nodes = Array.make leaf_count first_leaf in
+    keys.(0) <- values.(min bf len - 1);
+    for chunk = 1 to leaf_count - 1 do
+      let offset = chunk * bf in
+      let chunk_len = min bf (len - offset) in
+      let arr = Array.sub values offset chunk_len in
+      keys.(chunk) <- arr.(chunk_len - 1);
+      nodes.(chunk) <- Node.Leaf { values = arr; len = chunk_len; address = None; dirty = true }
+    done;
+    let rec build_level keys nodes =
+      let n = Array.length nodes in
+      if n = 1 then Tree nodes.(0)
+      else
+        let parent_count = ceil_div_positive n bf in
+        let parent_keys = Array.make parent_count keys.(0) in
+        let first_parent =
+          let first_len = min bf n in
+          let k = Array.sub keys 0 first_len in
+          let c = Array.sub nodes 0 first_len in
+          parent_keys.(0) <- k.(first_len - 1);
+          Node.Branch { keys = k; children = c; address = None; dirty = true }
+        in
+        let parent_nodes = Array.make parent_count first_parent in
+        for chunk = 1 to parent_count - 1 do
+          let offset = chunk * bf in
+          let chunk_len = min bf (n - offset) in
+          let k = Array.sub keys offset chunk_len in
+          let c = Array.sub nodes offset chunk_len in
+          parent_keys.(chunk) <- k.(chunk_len - 1);
+          parent_nodes.(chunk) <- Node.Branch { keys = k; children = c; address = None; dirty = true }
+        done;
+        build_level parent_keys parent_nodes
+    in
+    build_level keys nodes
 
 type 'a tree_edit_result =
   | Tree_edit_unchanged
+  | Tree_edit_empty
+  | Tree_edit_one of 'a * 'a node
+  | Tree_edit_two of 'a * 'a node * 'a * 'a node
   | Tree_edit_changed of ('a * 'a node) list
 
 let array_insert_len values len index value =
@@ -404,14 +429,6 @@ let array_split values =
 (* cljs persistent-sorted-set keeps the previous storage address on a
    modified node and re-stores it in place: the first replacement node
    inherits [first_address], additional nodes get fresh addresses. *)
-let tree_leaf_refs_of_arrays ?first_address arrays =
-  arrays
-  |> List.mapi (fun index values ->
-      let address = if index = 0 then first_address else None in
-      ( values.(Array.length values - 1),
-        Node.Leaf
-          { values; len = Array.length values; address; dirty = true } ))
-
 let tree_branch_refs_of_arrays ?first_address settings keys children =
   let length = Array.length keys in
   if length = 0 then []
@@ -472,7 +489,7 @@ let branch_replace_one settings ?address keys children index key child =
   children.(index) <- child;
   tree_branch_refs_of_arrays ?first_address:address settings keys children
 
-let min_child_occupancy settings = max 1 ((settings.branching_factor + 1) / 2)
+let min_child_occupancy settings = ceil_div_positive settings.branching_factor 2
 
 let array_append left right =
   let left_length = Array.length left in
@@ -504,44 +521,32 @@ let node_address = function
 let total_cmp order_cmp equality_cmp left right =
   match order_cmp left right with 0 -> equality_cmp left right | n -> n
 
-let find_insert_index_len order_cmp equality_cmp value values length =
-  let low = ref 0 in
-  let high = ref (length - 1) in
-  while !low <= !high do
-    let middle = (!low + !high) / 2 in
-    if total_cmp order_cmp equality_cmp values.(middle) value < 0 then
-      low := middle + 1
-    else high := middle - 1
-  done;
-  let index = !low in
-  if index < length && total_cmp order_cmp equality_cmp values.(index) value = 0
-  then `Found index
-  else `Insert index
+let find_insert_index_len_cmp cmp value values length =
+  let rec loop low high =
+    if low > high then `Insert low
+    else
+      let middle = (low + high) lsr 1 in
+      let c = cmp values.(middle) value in
+      if c < 0 then loop (middle + 1) high
+      else if c > 0 then loop low (middle - 1)
+      else `Found middle
+  in
+  loop 0 (length - 1)
 
-let find_remove_index_len order_cmp equality_cmp value values length =
-  let low = ref 0 in
-  let high = ref (length - 1) in
-  while !low <= !high do
-    let middle = (!low + !high) / 2 in
-    if total_cmp order_cmp equality_cmp values.(middle) value < 0 then
-      low := middle + 1
-    else high := middle - 1
-  done;
-  let index = !low in
-  if index < length && total_cmp order_cmp equality_cmp values.(index) value = 0
-  then Some index
-  else None
+let find_remove_index_len_cmp cmp value values length =
+  let rec loop low high =
+    if low > high then None
+    else
+      let middle = (low + high) lsr 1 in
+      let c = cmp values.(middle) value in
+      if c < 0 then loop (middle + 1) high
+      else if c > 0 then loop low (middle - 1)
+      else Some middle
+  in
+  loop 0 (length - 1)
 
 let find_index_by_cmp_len cmp value values length =
-  let low = ref 0 in
-  let high = ref (length - 1) in
-  while !low <= !high do
-    let middle = (!low + !high) / 2 in
-    if cmp values.(middle) value < 0 then low := middle + 1
-    else high := middle - 1
-  done;
-  let index = !low in
-  if index < length && cmp values.(index) value = 0 then Some index else None
+  find_remove_index_len_cmp cmp value values length
 
 let find_index_by_cmp cmp value values =
   find_index_by_cmp_len cmp value values (Array.length values)
@@ -563,7 +568,7 @@ let find_child_index key_cmp value keys =
   while !low <= !high do
     let middle = (!low + !high) / 2 in
     let key = keys.(middle) in
-    if key_cmp value key <= 0 then (
+    if key_cmp key value >= 0 then (
       best := middle;
       high := middle - 1)
     else low := middle + 1
@@ -620,13 +625,6 @@ let node_branch_parts storage = function
       | Node.Branch { keys; children; _ } -> Some (keys, children)
       | Node.Ref _ | Node.Leaf _ -> None)
   | Node.Leaf _ -> None
-
-let add_leaf_refs settings ?address inserted =
-  let changed =
-    if Array.length inserted <= settings.branching_factor then [ inserted ]
-    else array_split inserted
-  in
-  tree_leaf_refs_of_arrays ?first_address:address changed
 
 let branch_refs_of_arrays ?first_address settings keys children =
   tree_branch_refs_of_arrays ?first_address settings keys children
@@ -856,11 +854,71 @@ let rebalance_branch_child storage settings ?address keys children index
         | Some changed -> Some changed
         | None -> rebalance_with_left ())
 
-let rec add_to_address storage settings order_cmp equality_cmp key_cmp value
-    address =
+let branch_replace_one_edit settings ?address keys children index key child =
+  let len = Array.length keys in
+  if len <= settings.branching_factor then (
+    let keys =
+      if key == keys.(index) then keys
+      else (
+        let copy = Array.copy keys in
+        copy.(index) <- key;
+        copy)
+    in
+    let children = Array.copy children in
+    children.(index) <- child;
+    Tree_edit_one
+      (keys.(len - 1), Node.Branch { keys; children; address; dirty = true }))
+  else
+    Tree_edit_changed
+      (branch_replace_one settings ?address keys children index key child)
+
+let branch_splice_two settings ?address keys children index k1 c1 k2 c2 =
+  let length = Array.length keys in
+  let result_length = length + 1 in
+  let result_keys = Array.make result_length k1 in
+  let result_children = Array.make result_length c1 in
+  Array.blit keys 0 result_keys 0 index;
+  Array.blit children 0 result_children 0 index;
+  result_keys.(index) <- k1;
+  result_children.(index) <- c1;
+  result_keys.(index + 1) <- k2;
+  result_children.(index + 1) <- c2;
+  Array.blit keys (index + 1) result_keys (index + 2) (length - index - 1);
+  Array.blit children (index + 1) result_children (index + 2) (length - index - 1);
+  if result_length <= settings.branching_factor then
+    Tree_edit_one
+      ( result_keys.(result_length - 1),
+        Node.Branch
+          {
+            keys = result_keys;
+            children = result_children;
+            address;
+            dirty = true;
+          } )
+  else
+    let left_len = result_length / 2 in
+    let right_len = result_length - left_len in
+    let lk = Array.sub result_keys 0 left_len in
+    let lc = Array.sub result_children 0 left_len in
+    let rk = Array.sub result_keys left_len right_len in
+    let rc = Array.sub result_children left_len right_len in
+    Tree_edit_two
+      ( lk.(left_len - 1),
+        Node.Branch { keys = lk; children = lc; address; dirty = true },
+        rk.(right_len - 1),
+        Node.Branch { keys = rk; children = rc; address = None; dirty = true }
+      )
+
+let tree_edit_of_refs = function
+  | [] -> Tree_edit_empty
+  | [ (k, n) ] -> Tree_edit_one (k, n)
+  | [ (k1, n1); (k2, n2) ] -> Tree_edit_two (k1, n1, k2, n2)
+  | refs -> Tree_edit_changed refs
+
+let rec add_to_address storage settings cmp value address =
   match restore_stored_node storage address with
   | Leaf values ->
-      add_to_node (Some storage) settings order_cmp equality_cmp key_cmp value
+      add_to_node (Some storage) settings cmp value
         (Node.Leaf
            {
              values;
@@ -869,68 +927,61 @@ let rec add_to_address storage settings order_cmp equality_cmp key_cmp value
              dirty = false;
            })
   | Branch (keys, child_addresses) ->
-      add_to_node (Some storage) settings order_cmp equality_cmp key_cmp value
+      add_to_node (Some storage) settings cmp value
         (node_of_stored_branch keys child_addresses address)
 
-and add_to_node storage settings order_cmp equality_cmp key_cmp value = function
+and add_to_node storage settings cmp value = function
   | Node.Ref _ as node ->
-      add_to_node storage settings order_cmp equality_cmp key_cmp value
+      add_to_node storage settings cmp value
         (force_ref_node (storage_required storage) node)
   | Node.Leaf { values; len; address; _ } -> (
-      match find_insert_index_len order_cmp equality_cmp value values len with
+      match find_insert_index_len_cmp cmp value values len with
       | `Found _ -> Tree_edit_unchanged
       | `Insert index ->
           let inserted = array_insert_len values len index value in
           if len < settings.branching_factor then
-            (* common case: the leaf does not split, emit it directly
-               instead of going through the generic chunking pipeline *)
-            Tree_edit_changed
-              [
-                ( inserted.(len),
-                  Node.Leaf
-                    {
-                      values = inserted;
-                      len = len + 1;
-                      address;
-                      dirty = true;
-                    } );
-              ]
-          else Tree_edit_changed (add_leaf_refs settings ?address inserted))
-  | Node.Branch { keys; children; address; _ } -> (
-      let index = find_child_index key_cmp value keys in
-      match
-        add_to_node storage settings order_cmp equality_cmp key_cmp value
-          children.(index)
-      with
-      | Tree_edit_unchanged -> Tree_edit_unchanged
-      | Tree_edit_changed [ (key, child) ] ->
-          if Array.length keys <= settings.branching_factor then (
-            (* common case: the branch does not split, replace the child
-               in place and emit the branch directly *)
-            let keys = Array.copy keys in
-            let children = Array.copy children in
-            keys.(index) <- key;
-            children.(index) <- child;
-            Tree_edit_changed
-              [
-                ( keys.(Array.length keys - 1),
-                  Node.Branch { keys; children; address; dirty = true } );
-              ])
+            Tree_edit_one
+              ( inserted.(len),
+                Node.Leaf
+                  { values = inserted; len = len + 1; address; dirty = true } )
           else
-            branch_replace_one settings ?address keys children index key
-              child
-            |> fun changed -> Tree_edit_changed changed
+            let total = len + 1 in
+            let left_len = total / 2 in
+            let right_len = total - left_len in
+            let left = Array.sub inserted 0 left_len in
+            let right = Array.sub inserted left_len right_len in
+            Tree_edit_two
+              ( left.(left_len - 1),
+                Node.Leaf { values = left; len = left_len; address; dirty = true },
+                right.(right_len - 1),
+                Node.Leaf
+                  {
+                    values = right;
+                    len = right_len;
+                    address = None;
+                    dirty = true;
+                  } ))
+  | Node.Branch { keys; children; address; _ } -> (
+      let index = find_child_index cmp value keys in
+      match add_to_node storage settings cmp value children.(index) with
+      | Tree_edit_unchanged -> Tree_edit_unchanged
+      | Tree_edit_one (key, child) ->
+          branch_replace_one_edit settings ?address keys children index key child
+      | Tree_edit_two (k1, c1, k2, c2) ->
+          branch_splice_two settings ?address keys children index k1 c1 k2 c2
+      | Tree_edit_empty ->
+          let keys, children = branch_splice_one keys children index [] in
+          tree_edit_of_refs
+            (branch_refs_of_arrays ?first_address:address settings keys children)
       | Tree_edit_changed changed ->
           let keys, children = branch_splice_one keys children index changed in
-          branch_refs_of_arrays ?first_address:address settings keys children
-          |> fun changed -> Tree_edit_changed changed)
+          tree_edit_of_refs
+            (branch_refs_of_arrays ?first_address:address settings keys children))
 
-let rec remove_from_address storage settings order_cmp equality_cmp key_cmp
-    value address =
+let rec remove_from_address storage settings cmp value address =
   match restore_stored_node storage address with
   | Leaf values ->
-      remove_from_node (Some storage) settings order_cmp equality_cmp key_cmp
-        value
+      remove_from_node (Some storage) settings cmp value
         (Node.Leaf
            {
              values;
@@ -939,78 +990,73 @@ let rec remove_from_address storage settings order_cmp equality_cmp key_cmp
              dirty = false;
            })
   | Branch (keys, child_addresses) ->
-      remove_from_node (Some storage) settings order_cmp equality_cmp key_cmp
-        value
+      remove_from_node (Some storage) settings cmp value
         (node_of_stored_branch keys child_addresses address)
 
-and remove_from_node storage settings order_cmp equality_cmp key_cmp value =
-  function
+and remove_from_node storage settings cmp value = function
   | Node.Ref _ as node ->
-      remove_from_node storage settings order_cmp equality_cmp key_cmp value
+      remove_from_node storage settings cmp value
         (force_ref_node (storage_required storage) node)
   | Node.Leaf { values; len; address; _ } -> (
-      match find_remove_index_len order_cmp equality_cmp value values len with
+      match find_remove_index_len_cmp cmp value values len with
       | None -> Tree_edit_unchanged
       | Some index -> (
           array_remove_len values len index |> function
-          | [||] -> Tree_edit_changed []
+          | [||] -> Tree_edit_empty
           | values ->
-              Tree_edit_changed
-                [
-                  ( values.(Array.length values - 1),
-                    Node.Leaf
-                      {
-                        values;
-                        len = Array.length values;
-                        address;
-                        dirty = true;
-                      } );
-                ]))
+              let new_len = Array.length values in
+              Tree_edit_one
+                ( values.(new_len - 1),
+                  Node.Leaf { values; len = new_len; address; dirty = true } )))
   | Node.Branch { keys; children; address; _ } -> (
-      let index = find_child_index key_cmp value keys in
-      match
-        remove_from_node storage settings order_cmp equality_cmp key_cmp value
-          children.(index)
-      with
+      let index = find_child_index cmp value keys in
+      match remove_from_node storage settings cmp value children.(index) with
       | Tree_edit_unchanged -> Tree_edit_unchanged
-      | Tree_edit_changed [ (key, child) ] ->
-          let changed =
-            match
-              rebalance_leaf_child storage settings ?address keys children
-                index child
-            with
-            | Some changed -> changed
-            | None -> (
-                match
-                  rebalance_branch_child storage settings ?address keys
-                    children index child
-                with
-                | Some changed -> changed
-                | None ->
-                    if Array.length keys <= settings.branching_factor then (
-                      (* common case: the child stays a single node, replace
-                         it in place instead of rebuilding the branch *)
-                      let keys = Array.copy keys in
-                      let children = Array.copy children in
-                      keys.(index) <- key;
-                      children.(index) <- child;
-                      [ ( keys.(Array.length keys - 1)
-                        , Node.Branch
-                            { keys; children; address; dirty = true } )
-                        ])
-                    else
-                      branch_replace_one settings ?address keys children
-                        index key child)
-          in
-          Tree_edit_changed changed
+      | Tree_edit_one (key, child) -> (
+          match
+            rebalance_leaf_child storage settings ?address keys children index
+              child
+          with
+          | Some changed -> tree_edit_of_refs changed
+          | None -> (
+              match
+                rebalance_branch_child storage settings ?address keys children
+                  index child
+              with
+              | Some changed -> tree_edit_of_refs changed
+              | None ->
+                  branch_replace_one_edit settings ?address keys children index
+                    key child))
+      | Tree_edit_empty ->
+          let keys, children = branch_splice_one keys children index [] in
+          Tree_edit_changed
+            (branch_refs_of_arrays ?first_address:address settings keys children)
+      | Tree_edit_two (k1, c1, k2, c2) ->
+          branch_splice_two settings ?address keys children index k1 c1 k2 c2
       | Tree_edit_changed changed ->
           let keys, children = branch_splice_one keys children index changed in
-          branch_refs_of_arrays ?first_address:address settings keys children
-          |> fun changed -> Tree_edit_changed changed)
+          Tree_edit_changed
+            (branch_refs_of_arrays ?first_address:address settings keys children))
+
+let data_of_tree_edit settings = function
+  | Tree_edit_empty -> Empty
+  | Tree_edit_one (_, root) -> Tree root
+  | Tree_edit_two (k1, c1, k2, c2) ->
+      Tree
+        (Node.Branch
+           {
+             keys = [| k1; k2 |];
+             children = [| c1; c2 |];
+             address = None;
+             dirty = true;
+           })
+  | Tree_edit_changed changed -> (
+      match node_of_refs settings changed with
+      | None -> Empty
+      | Some root -> Tree root)
+  | Tree_edit_unchanged -> invalid_arg "unexpected unchanged edit"
 
 let add value set =
-  let equality_cmp = set.cmp in
-  let key_cmp = set.cmp in
   let increment_count_cache set =
     {
       set with
@@ -1020,83 +1066,332 @@ let add value set =
   match set.data with
   | Deferred { address } -> (
       let storage = storage_required set.set_storage in
-      match
-        add_to_address storage set.set_settings set.cmp equality_cmp key_cmp
-          value address
-      with
+      match add_to_address storage set.set_settings set.cmp value address with
       | Tree_edit_unchanged -> set
-      | Tree_edit_changed changed ->
-          increment_count_cache { set with data = data_of_changed_refs changed }
-      )
+      | edit ->
+          increment_count_cache
+            { set with data = data_of_tree_edit set.set_settings edit })
   | Tree root -> (
       match
-        add_to_node set.set_storage set.set_settings set.cmp equality_cmp
-          key_cmp value root
+        add_to_node set.set_storage set.set_settings set.cmp value root
       with
       | Tree_edit_unchanged -> set
-      | Tree_edit_changed changed ->
+      | edit ->
           increment_count_cache
-            {
-              set with
-              data =
-                (match node_of_refs set.set_settings changed with
-                | None -> Empty
-                | Some root -> Tree root);
-            })
+            { set with data = data_of_tree_edit set.set_settings edit })
   | Empty ->
+      let values = [| value |] in
       {
         set with
-        data = data_of_sorted_values set.set_settings [ value ];
+        data =
+          Tree
+            (Node.Leaf { values; len = 1; address = None; dirty = true });
         count_cache = Some 1;
       }
 
-let distinct_sorted_values cmp values =
-  let rec loop acc = function
-    | [] -> List.rev acc
-    | value :: rest -> (
-        match acc with
-        | previous :: _ when cmp previous value = 0 -> loop acc rest
-        | _ -> loop (value :: acc) rest)
-  in
-  loop [] values
+let dedup_sorted_array cmp values =
+  let n = Array.length values in
+  if n <= 1 then (values, n)
+  else
+    let rec first_dup i =
+      if i >= n then n
+      else if cmp values.(i - 1) values.(i) = 0 then i
+      else first_dup (i + 1)
+    in
+    let dup_at = first_dup 1 in
+    if dup_at = n then (values, n)
+    else
+      let out = Array.make n values.(0) in
+      Array.blit values 0 out 0 dup_at;
+      let write = ref dup_at in
+      for i = dup_at + 1 to n - 1 do
+        let v = values.(i) in
+        if cmp out.(!write - 1) v <> 0 then (
+          out.(!write) <- v;
+          incr write)
+      done;
+      (out, !write)
 
-let distinct_sorted_array_values cmp values =
-  let acc = ref [] in
-  let previous = ref None in
-  for i = 0 to Array.length values - 1 do
-    let value = values.(i) in
-    match !previous with
-    | Some previous when cmp previous value = 0 -> ()
-    | _ ->
-        acc := value :: !acc;
-        previous := Some value
+let split_even_leaf_refs ?first_address bf values total =
+  let count = ceil_div_positive total bf in
+  let base = total / count in
+  let rem = total mod count in
+  let refs = ref [] in
+  let offset = ref total in
+  for idx = count - 1 downto 0 do
+    let chunk_len = if idx < rem then base + 1 else base in
+    offset := !offset - chunk_len;
+    let sub = Array.sub values !offset chunk_len in
+    let address = if idx = 0 then first_address else None in
+    refs :=
+      ( sub.(chunk_len - 1),
+        Node.Leaf { values = sub; len = chunk_len; address; dirty = true } )
+      :: !refs
   done;
-  List.rev !acc
+  !refs
+
+let split_even_branch_refs ?first_address bf keys children total =
+  let count = ceil_div_positive total bf in
+  let base = total / count in
+  let rem = total mod count in
+  let refs = ref [] in
+  let offset = ref total in
+  for idx = count - 1 downto 0 do
+    let chunk_len = if idx < rem then base + 1 else base in
+    offset := !offset - chunk_len;
+    let sub_k = Array.sub keys !offset chunk_len in
+    let sub_c = Array.sub children !offset chunk_len in
+    let address = if idx = 0 then first_address else None in
+    refs :=
+      ( sub_k.(chunk_len - 1),
+        Node.Branch { keys = sub_k; children = sub_c; address; dirty = true } )
+      :: !refs
+  done;
+  !refs
+
+let merge_sorted_into_leaf cmp bf ?address leaf len values lo hi =
+  let batch_len = hi - lo in
+  let buf = Array.make (len + batch_len) values.(lo) in
+  let i = ref 0 in
+  let j = ref lo in
+  let w = ref 0 in
+  let added = ref 0 in
+  while !i < len && !j < hi do
+    let lv = leaf.(!i) in
+    let rv = values.(!j) in
+    let c = cmp lv rv in
+    if c < 0 then (
+      buf.(!w) <- lv;
+      incr w;
+      incr i)
+    else if c > 0 then (
+      buf.(!w) <- rv;
+      incr w;
+      incr added;
+      incr j)
+    else (
+      buf.(!w) <- lv;
+      incr w;
+      incr i;
+      incr j)
+  done;
+  if !i < len then (
+    let rem = len - !i in
+    Array.blit leaf !i buf !w rem;
+    w := !w + rem);
+  while !j < hi do
+    buf.(!w) <- values.(!j);
+    incr w;
+    incr added;
+    incr j
+  done;
+  let total = !w in
+  if !added = 0 then (0, Tree_edit_unchanged)
+  else if total <= bf then
+    let arr = if total = Array.length buf then buf else Array.sub buf 0 total in
+    ( !added,
+      Tree_edit_one
+        (arr.(total - 1), Node.Leaf { values = arr; len = total; address; dirty = true })
+    )
+  else
+    (!added, Tree_edit_changed (split_even_leaf_refs ?first_address:address bf buf total))
+
+let rec add_sorted_range_to_node storage settings cmp values lo hi = function
+  | Node.Ref _ as node ->
+      add_sorted_range_to_node storage settings cmp values lo hi
+        (force_ref_node (storage_required storage) node)
+  | Node.Leaf { values = leaf; len; address; _ } ->
+      merge_sorted_into_leaf cmp settings.branching_factor ?address leaf len
+        values lo hi
+  | Node.Branch { keys; children; address; _ } ->
+      let n = Array.length children in
+      let first_idx = find_child_index cmp values.(lo) keys in
+      let updates = ref [] in
+      let total_added = ref 0 in
+      let total_delta = ref 0 in
+      let keys_changed = ref false in
+      let pos = ref lo in
+      let child_idx = ref first_idx in
+      while !pos < hi do
+        let idx = !child_idx in
+        let sub_lo = !pos in
+        let sub_hi =
+          if idx = n - 1 then hi
+          else
+            let child_max = keys.(idx) in
+            let p = ref sub_lo in
+            while !p < hi && cmp values.(!p) child_max <= 0 do
+              incr p
+            done;
+            !p
+        in
+        if sub_hi > sub_lo then (
+          let added, edit =
+            add_sorted_range_to_node storage settings cmp values sub_lo sub_hi
+              children.(idx)
+          in
+          if added > 0 then (
+            total_added := !total_added + added;
+            match edit with
+            | Tree_edit_unchanged -> ()
+            | Tree_edit_one (k, c) ->
+                if k != keys.(idx) then keys_changed := true;
+                updates := (idx, [ (k, c) ]) :: !updates
+            | Tree_edit_two (k1, c1, k2, c2) ->
+                keys_changed := true;
+                total_delta := !total_delta + 1;
+                updates := (idx, [ (k1, c1); (k2, c2) ]) :: !updates
+            | Tree_edit_changed refs ->
+                keys_changed := true;
+                total_delta := !total_delta + List.length refs - 1;
+                updates := (idx, refs) :: !updates
+            | Tree_edit_empty ->
+                keys_changed := true;
+                total_delta := !total_delta - 1;
+                updates := (idx, []) :: !updates));
+        pos := sub_hi;
+        if !pos < hi then
+          child_idx :=
+            if idx + 1 < n && cmp values.(!pos) keys.(idx + 1) <= 0 then idx + 1
+            else find_child_index cmp values.(!pos) keys
+      done;
+      if !total_added = 0 then (0, Tree_edit_unchanged)
+      else if !total_delta = 0 && n <= settings.branching_factor then (
+        let new_keys = if !keys_changed then Array.copy keys else keys in
+        let new_children = Array.copy children in
+        List.iter
+          (fun (idx, refs) ->
+            match refs with
+            | [ (k, c) ] ->
+                if !keys_changed then new_keys.(idx) <- k;
+                new_children.(idx) <- c
+            | _ -> invalid_arg "expected single replacement")
+          !updates;
+        ( !total_added,
+          Tree_edit_one
+            ( new_keys.(n - 1),
+              Node.Branch
+                {
+                  keys = new_keys;
+                  children = new_children;
+                  address;
+                  dirty = true;
+                } ) ))
+      else
+        let new_len = n + !total_delta in
+        let new_keys = Array.make new_len keys.(0) in
+        let new_children = Array.make new_len children.(0) in
+        let ordered = List.rev !updates in
+        let src = ref 0 in
+        let dst = ref 0 in
+        List.iter
+          (fun (idx, refs) ->
+            let copy_len = idx - !src in
+            if copy_len > 0 then (
+              Array.blit keys !src new_keys !dst copy_len;
+              Array.blit children !src new_children !dst copy_len;
+              dst := !dst + copy_len);
+            List.iter
+              (fun (k, c) ->
+                new_keys.(!dst) <- k;
+                new_children.(!dst) <- c;
+                incr dst)
+              refs;
+            src := idx + 1)
+          ordered;
+        let tail = n - !src in
+        if tail > 0 then (
+          Array.blit keys !src new_keys !dst tail;
+          Array.blit children !src new_children !dst tail);
+        if new_len <= settings.branching_factor then
+          ( !total_added,
+            Tree_edit_one
+              ( new_keys.(new_len - 1),
+                Node.Branch
+                  {
+                    keys = new_keys;
+                    children = new_children;
+                    address;
+                    dirty = true;
+                  } ) )
+        else
+          ( !total_added,
+            Tree_edit_changed
+              (split_even_branch_refs ?first_address:address
+                 settings.branching_factor new_keys new_children new_len) )
+
+let add_sorted_array values set =
+  let raw_len = Array.length values in
+  if raw_len = 0 then set
+  else if raw_len = 1 then add values.(0) set
+  else
+    let distinct, len = dedup_sorted_array set.cmp values in
+    if len = 0 then set
+    else if len = 1 then add distinct.(0) set
+    else
+      match set.data with
+      | Empty ->
+          {
+            set with
+            data = data_of_distinct_sorted_array set.set_settings distinct len;
+            count_cache = Some len;
+          }
+      | Deferred { address } -> (
+          let storage = storage_required set.set_storage in
+          let root = node_of_stored_node storage address in
+          let added, edit =
+            add_sorted_range_to_node set.set_storage set.set_settings set.cmp
+              distinct 0 len root
+          in
+          if added = 0 then set
+          else
+            {
+              set with
+              data = data_of_tree_edit set.set_settings edit;
+              count_cache = Option.map (fun c -> c + added) set.count_cache;
+            })
+      | Tree root ->
+          let added, edit =
+            add_sorted_range_to_node set.set_storage set.set_settings set.cmp
+              distinct 0 len root
+          in
+          if added = 0 then set
+          else
+            {
+              set with
+              data = data_of_tree_edit set.set_settings edit;
+              count_cache = Option.map (fun c -> c + added) set.count_cache;
+            }
+
+let add_array values set =
+  let n = Array.length values in
+  if n = 0 then set
+  else if n = 1 then add values.(0) set
+  else
+    let copy = Array.copy values in
+    Array.stable_sort set.cmp copy;
+    add_sorted_array copy set
 
 let of_list_by ?settings ?storage ?cmp values =
   let set = empty_by ?settings ?storage ?cmp () in
   let values = Array.of_list values in
   Array.stable_sort set.cmp values;
-  let values = distinct_sorted_array_values set.cmp values in
+  let distinct, len = dedup_sorted_array set.cmp values in
   {
     set with
-    data = data_of_sorted_values set.set_settings values;
-    count_cache = Some (List.length values);
+    data = data_of_distinct_sorted_array set.set_settings distinct len;
+    count_cache = Some len;
   }
 
 let of_list values = of_list_by values
 
 let of_sorted_array_by ?settings ?storage ?cmp values =
   let set = empty_by ?settings ?storage ?cmp () in
-  let values_list = ref [] in
-  for i = Array.length values - 1 downto 0 do
-    values_list := values.(i) :: !values_list
-  done;
-  let values = distinct_sorted_values set.cmp !values_list in
+  let distinct, len = dedup_sorted_array set.cmp values in
   {
     set with
-    data = data_of_sorted_values set.set_settings values;
-    count_cache = Some (List.length values);
+    data = data_of_distinct_sorted_array set.set_settings distinct len;
+    count_cache = Some len;
   }
 
 let of_sorted_array values = of_sorted_array_by values
@@ -1107,9 +1402,7 @@ let rec collapse_root = function
   | Tree (Node.Branch { children = [| child |]; _ }) -> collapse_root (Tree child)
   | data -> data
 
-let remove value set =
-  let equality_cmp = set.cmp in
-  let key_cmp = set.cmp in
+let remove_by ~cmp value set =
   let finish_remove set =
     {
       set with
@@ -1121,29 +1414,23 @@ let remove value set =
   | Deferred { address } -> (
       let storage = storage_required set.set_storage in
       match
-        remove_from_address storage set.set_settings set.cmp equality_cmp
-          key_cmp value address
+        remove_from_address storage set.set_settings cmp value address
       with
       | Tree_edit_unchanged -> set
-      | Tree_edit_changed changed ->
-          finish_remove { set with data = data_of_changed_refs changed }
-      )
+      | edit ->
+          finish_remove
+            { set with data = data_of_tree_edit set.set_settings edit })
   | Tree root -> (
       match
-        remove_from_node set.set_storage set.set_settings set.cmp equality_cmp
-          key_cmp value root
+        remove_from_node set.set_storage set.set_settings cmp value root
       with
       | Tree_edit_unchanged -> set
-      | Tree_edit_changed changed ->
+      | edit ->
           finish_remove
-            {
-              set with
-              data =
-                (match node_of_refs set.set_settings changed with
-                | None -> Empty
-                | Some root -> Tree root);
-            })
+            { set with data = data_of_tree_edit set.set_settings edit })
   | Empty -> set
+
+let remove value set = remove_by ~cmp:set.cmp value set
 
 type 'a invariant_info = {
   min_key : 'a option;
@@ -1345,8 +1632,10 @@ let rec fold_node storage f init = function
         (fun acc child -> fold_node storage f acc child)
         init children
 
+let known_count (set : 'a t) = set.count_cache
+
 let count (set : 'a t) =
-  match set.count_cache with
+  match known_count set with
   | Some count -> count
   | None -> (
       match set.data with
@@ -1472,99 +1761,13 @@ let rec reverse_slice_deferred_into storage cmp from_ to_ address acc =
 let reverse_slice_deferred storage cmp from_ to_ address =
   List.rev (reverse_slice_deferred_into storage cmp from_ to_ address [])
 
-let rec slice_tree_into storage cmp from_ to_ node acc =
-  match node with
-  | Node.Ref _ ->
-      slice_tree_into storage cmp from_ to_
-        (force_ref_node (storage_required storage) node)
-        acc
-  | Node.Leaf { values; len; _ } ->
-      slice_array_into_len cmp from_ to_ values len acc
-  | Node.Branch { keys; children; _ } ->
-      let rec collect previous_key acc index =
-        if index >= Array.length children then acc
-        else
-          let key = keys.(index) in
-          if child_after_range cmp to_ previous_key then acc
-          else if child_before_range cmp from_ key then
-            collect (Some key) acc (index + 1)
-          else
-            let acc =
-              slice_tree_into storage cmp from_ to_ children.(index) acc
-            in
-            collect (Some key) acc (index + 1)
-      in
-      collect None acc 0
-
-let slice_tree storage cmp from_ to_ root =
-  List.rev (slice_tree_into storage cmp from_ to_ root [])
-
-let rec reverse_slice_tree_into storage cmp from_ to_ node acc =
-  match node with
-  | Node.Ref _ ->
-      reverse_slice_tree_into storage cmp from_ to_
-        (force_ref_node (storage_required storage) node)
-        acc
-  | Node.Leaf { values; len; _ } ->
-      reverse_slice_array_into_len cmp from_ to_ values len acc
-  | Node.Branch { keys; children; _ } ->
-      let rec collect acc index =
-        if index < 0 then acc
-        else
-          let key = keys.(index) in
-          let previous_key =
-            if index = 0 then None else Some keys.(index - 1)
-          in
-          let child_above_range =
-            match (from_, previous_key) with
-            | Some from_, Some previous_key -> cmp previous_key from_ > 0
-            | _ -> false
-          in
-          let child_below_range =
-            match to_ with Some to_ -> cmp key to_ < 0 | None -> false
-          in
-          if child_above_range then collect acc (index - 1)
-          else if child_below_range then acc
-          else
-            let acc =
-              reverse_slice_tree_into storage cmp from_ to_ children.(index) acc
-            in
-            collect acc (index - 1)
-      in
-      collect acc (Array.length children - 1)
-
-let reverse_slice_tree storage cmp from_ to_ root =
-  List.rev (reverse_slice_tree_into storage cmp from_ to_ root [])
-
-type 'a cursor_child = Cursor_node of 'a node | Cursor_address of string
-
-type 'a cursor_frame = {
-  keys : 'a array;
-  children : 'a cursor_child array;
-  mutable index : int;
-}
-
-type 'a cursor = {
-  storage : 'a storage option;
-  cmp : 'a comparator;
-  direction : direction;
-  mutable lower : 'a option;
-  upper : 'a option;
-  root : 'a cursor_child;
-  mutable initialized : bool;
-  mutable stack : 'a cursor_frame list;
-  mutable leaf : 'a array option;
-  mutable leaf_len : int;
-  mutable leaf_index : int;
-}
-
 let first_index_for_lower cmp lower keys =
   match lower with
   | None -> Some 0
   | Some lower ->
       let length = Array.length keys in
       if length = 0 then None
-      else if cmp lower keys.(length - 1) > 0 then None
+      else if cmp keys.(length - 1) lower < 0 then None
       else Some (find_child_index cmp lower keys)
 
 let first_child_index_strict key_cmp value keys =
@@ -1580,9 +1783,9 @@ let first_child_index_strict key_cmp value keys =
   let high = ref (length - 1) in
   let best = ref (-1) in
   while !low <= !high do
-    let middle = (!low + !high) / 2 in
+    let middle = (!low + !high) lsr 1 in
     let key = keys.(middle) in
-    if key_cmp value key < 0 then (
+    if key_cmp key value > 0 then (
       best := middle;
       high := middle - 1)
     else low := middle + 1
@@ -1600,43 +1803,242 @@ let lower_bound_index_len cmp lower values length =
   match lower with
   | None -> 0
   | Some lower ->
-      let low = ref 0 in
-      let high = ref (length - 1) in
-      while !low <= !high do
-        let middle = (!low + !high) / 2 in
-        if cmp values.(middle) lower < 0 then low := middle + 1
-        else high := middle - 1
-      done;
-      !low
+      if length = 0 || cmp values.(0) lower >= 0 then 0
+      else
+        let low = ref 1 in
+        let high = ref (length - 1) in
+        while !low <= !high do
+          let middle = (!low + !high) lsr 1 in
+          if cmp values.(middle) lower < 0 then low := middle + 1
+          else high := middle - 1
+        done;
+        !low
 
 let upper_bound_index_len cmp upper values length =
   match upper with
   | None -> length - 1
   | Some upper ->
-      let low = ref 0 in
-      let high = ref (length - 1) in
-      while !low <= !high do
-        let middle = (!low + !high) / 2 in
-        if cmp values.(middle) upper <= 0 then low := middle + 1
-        else high := middle - 1
+      if length = 0 then -1
+      else if cmp values.(length - 1) upper <= 0 then length - 1
+      else
+        let low = ref 0 in
+        let high = ref (length - 2) in
+        while !low <= !high do
+          let middle = (!low + !high) lsr 1 in
+          if cmp values.(middle) upper <= 0 then low := middle + 1
+          else high := middle - 1
+        done;
+        !low - 1
+
+let first_index_for_lower_int cmp from_ keys =
+  match from_ with
+  | None -> if Array.length keys = 0 then -1 else 0
+  | Some lower ->
+      let length = Array.length keys in
+      if length = 0 || cmp keys.(length - 1) lower < 0 then -1
+      else find_child_index cmp lower keys
+
+let first_index_for_upper_int cmp upper keys =
+  let length = Array.length keys in
+  if length = 0 then -1
+  else
+    match upper with
+    | None -> length - 1
+    | Some upper -> first_child_index_strict cmp upper keys
+
+let rec iter_range_node_asc storage cmp from_ to_ f = function
+  | Node.Ref _ as node ->
+      iter_range_node_asc storage cmp from_ to_ f
+        (force_ref_node (storage_required storage) node)
+  | Node.Leaf { values; len; _ } ->
+      let start = lower_bound_index_len cmp from_ values len in
+      let stop = upper_bound_index_len cmp to_ values len in
+      for i = start to stop do
+        f values.(i)
+      done
+  | Node.Branch { keys; children; _ } ->
+      let start_idx = first_index_for_lower_int cmp from_ keys in
+      if start_idx >= 0 then (
+        let n = Array.length children in
+        let index = ref start_idx in
+        let done_ = ref false in
+        while !index < n && not !done_ do
+          let idx = !index in
+          let prev_gt_upper =
+            if idx = 0 then false
+            else
+              match to_ with
+              | Some upper -> cmp keys.(idx - 1) upper > 0
+              | None -> false
+          in
+          if prev_gt_upper then done_ := true
+          else (
+            let child_from =
+              if idx = start_idx then from_
+              else
+                match from_ with
+                | Some lower when idx > 0 && cmp keys.(idx - 1) lower >= 0 -> None
+                | _ -> from_
+            in
+            let child_to =
+              match to_ with
+              | Some upper when cmp keys.(idx) upper <= 0 -> None
+              | _ -> to_
+            in
+            iter_range_node_asc storage cmp child_from child_to f children.(idx);
+            incr index)
+        done)
+
+let rec fold_range_node_asc storage cmp from_ to_ f acc = function
+  | Node.Ref _ as node ->
+      fold_range_node_asc storage cmp from_ to_ f acc
+        (force_ref_node (storage_required storage) node)
+  | Node.Leaf { values; len; _ } ->
+      let start = lower_bound_index_len cmp from_ values len in
+      let stop = upper_bound_index_len cmp to_ values len in
+      let acc = ref acc in
+      for i = start to stop do
+        acc := f !acc values.(i)
       done;
-      !low - 1
+      !acc
+  | Node.Branch { keys; children; _ } ->
+      let start_idx = first_index_for_lower_int cmp from_ keys in
+      if start_idx < 0 then acc
+      else (
+        let n = Array.length children in
+        let acc = ref acc in
+        let index = ref start_idx in
+        let done_ = ref false in
+        while !index < n && not !done_ do
+          let idx = !index in
+          let prev_gt_upper =
+            if idx = 0 then false
+            else
+              match to_ with
+              | Some upper -> cmp keys.(idx - 1) upper > 0
+              | None -> false
+          in
+          if prev_gt_upper then done_ := true
+          else (
+            let child_from =
+              if idx = start_idx then from_
+              else
+                match from_ with
+                | Some lower when idx > 0 && cmp keys.(idx - 1) lower >= 0 -> None
+                | _ -> from_
+            in
+            let child_to =
+              match to_ with
+              | Some upper when cmp keys.(idx) upper <= 0 -> None
+              | _ -> to_
+            in
+            acc :=
+              fold_range_node_asc storage cmp child_from child_to f !acc
+                children.(idx);
+            incr index)
+        done;
+        !acc)
 
-let cursor_children_of_addresses keys child_addresses =
-  if Array.length keys <> Array.length child_addresses then
-    invalid_arg "branch keys and addresses arity mismatch";
-  ( keys,
-    Array.map (fun address -> Cursor_address address) child_addresses )
+let rec fold_range_node_desc storage cmp lower upper f acc = function
+  | Node.Ref _ as node ->
+      fold_range_node_desc storage cmp lower upper f acc
+        (force_ref_node (storage_required storage) node)
+  | Node.Leaf { values; len; _ } ->
+      let stop = upper_bound_index_len cmp upper values len in
+      let start = lower_bound_index_len cmp lower values len in
+      let acc = ref acc in
+      for i = stop downto start do
+        acc := f !acc values.(i)
+      done;
+      !acc
+  | Node.Branch { keys; children; _ } ->
+      let start_idx = first_index_for_upper_int cmp upper keys in
+      if start_idx < 0 then acc
+      else (
+        let acc = ref acc in
+        let index = ref start_idx in
+        let done_ = ref false in
+        while !index >= 0 && not !done_ do
+          let idx = !index in
+          let key = keys.(idx) in
+          let below_lower =
+            match lower with
+            | Some lo -> cmp key lo < 0
+            | None -> false
+          in
+          if below_lower then done_ := true
+          else (
+            let child_lower =
+              match lower with
+              | Some lo when idx > 0 && cmp keys.(idx - 1) lo >= 0 -> None
+              | _ -> lower
+            in
+            let child_upper =
+              match upper with
+              | Some hi when cmp key hi <= 0 -> None
+              | _ -> upper
+            in
+            acc :=
+              fold_range_node_desc storage cmp child_lower child_upper f !acc
+                children.(idx);
+            decr index)
+        done;
+        !acc)
 
-let cursor_children_of_nodes children =
-  Array.map (fun child -> Cursor_node child) children
+let slice_tree storage cmp from_ to_ root =
+  List.rev
+    (fold_range_node_asc storage cmp from_ to_
+       (fun acc value -> value :: acc)
+       [] root)
+
+let reverse_slice_tree storage cmp from_ to_ root =
+  List.rev
+    (fold_range_node_desc storage cmp to_ from_
+       (fun acc value -> value :: acc)
+       [] root)
+
+type 'a cursor_child = Cursor_node of 'a node | Cursor_address of string
+
+type 'a cursor_children =
+  | Cursor_nodes of 'a node array
+  | Cursor_addresses of string array
+
+type 'a cursor_frame = {
+  keys : 'a array;
+  children : 'a cursor_children;
+  mutable index : int;
+}
+
+type 'a cursor = {
+  storage : 'a storage option;
+  cmp : 'a comparator;
+  direction : direction;
+  mutable lower : 'a option;
+  upper : 'a option;
+  root : 'a cursor_child;
+  mutable initialized : bool;
+  mutable stack : 'a cursor_frame list;
+  mutable leaf : 'a array option;
+  mutable leaf_len : int;
+  mutable leaf_index : int;
+}
+
+let cursor_children_length = function
+  | Cursor_nodes arr -> Array.length arr
+  | Cursor_addresses arr -> Array.length arr
+
+let cursor_children_get children index =
+  match children with
+  | Cursor_nodes arr -> Cursor_node arr.(index)
+  | Cursor_addresses arr -> Cursor_address arr.(index)
 
 let restore_cursor_child storage address =
   match storage.restore_node address with
   | Some (Leaf values) -> `Leaf (values, Array.length values)
   | Some (Branch (keys, child_addresses)) ->
-      let keys, children = cursor_children_of_addresses keys child_addresses in
-      `Branch (keys, children)
+      if Array.length keys <> Array.length child_addresses then
+        invalid_arg "branch keys and addresses arity mismatch";
+      `Branch (keys, Cursor_addresses child_addresses)
   | None -> invalid_arg ("stored node not found: " ^ address)
 
 let rec read_cursor_child storage = function
@@ -1645,7 +2047,7 @@ let rec read_cursor_child storage = function
         (Cursor_node (force_ref_node (storage_required storage) node))
   | Cursor_node (Node.Leaf { values; len; _ }) -> `Leaf (values, len)
   | Cursor_node (Node.Branch { keys; children; _ }) ->
-      `Branch (keys, cursor_children_of_nodes children)
+      `Branch (keys, Cursor_nodes children)
   | Cursor_address address ->
       restore_cursor_child (storage_required storage) address
 
@@ -1664,7 +2066,7 @@ let set_cursor_leaf cursor values len =
         upper_bound_index_len cursor.cmp cursor.upper values len)
 
 let push_cursor_branch cursor keys children =
-  if Array.length keys <> Array.length children then
+  if Array.length keys <> cursor_children_length children then
     invalid_arg "branch keys and children arity mismatch";
   let index =
     match cursor.direction with
@@ -1688,7 +2090,7 @@ and next_cursor_child cursor =
   | frame :: rest -> (
       match cursor.direction with
       | Asc ->
-          if frame.index >= Array.length frame.children then (
+          if frame.index >= cursor_children_length frame.children then (
             cursor.stack <- rest;
             next_cursor_child cursor)
           else
@@ -1700,7 +2102,7 @@ and next_cursor_child cursor =
               cursor.stack <- [];
               None)
             else
-              let child = frame.children.(frame.index) in
+              let child = cursor_children_get frame.children frame.index in
               frame.index <- frame.index + 1;
               Some child
       | Desc ->
@@ -1718,7 +2120,7 @@ and next_cursor_child cursor =
               cursor.stack <- [];
               None)
             else
-              let child = frame.children.(frame.index) in
+              let child = cursor_children_get frame.children frame.index in
               frame.index <- frame.index - 1;
               Some child)
 
@@ -1863,6 +2265,26 @@ let cursor_fold storage cmp direction lower upper root f init =
   in
   loop init
 
+let iter_range ?from_ ?to_ ?cmp f (set : 'a t) =
+  let cmp = Option.value ~default:set.cmp cmp in
+  match set.data with
+  | Empty -> ()
+  | Tree root -> iter_range_node_asc set.set_storage cmp from_ to_ f root
+  | Deferred { address } ->
+      let storage = storage_required set.set_storage in
+      let root = node_of_stored_node storage address in
+      iter_range_node_asc set.set_storage cmp from_ to_ f root
+
+let fold_range ?from_ ?to_ ?cmp f init (set : 'a t) =
+  let cmp = Option.value ~default:set.cmp cmp in
+  match set.data with
+  | Empty -> init
+  | Tree root -> fold_range_node_asc set.set_storage cmp from_ to_ f init root
+  | Deferred { address } ->
+      let storage = storage_required set.set_storage in
+      let root = node_of_stored_node storage address in
+      fold_range_node_asc set.set_storage cmp from_ to_ f init root
+
 let slice ?from_ ?to_ ?cmp (set : 'a t) =
   let cmp = Option.value ~default:set.cmp cmp in
   match set.data with
@@ -1888,48 +2310,59 @@ let seq_source_of_set set =
   | Deferred { address } ->
       Seq_deferred { storage = storage_required set.set_storage; address }
 
-let seq (set : 'a t) =
-  {
-    set_cmp = set.cmp;
-    direction = Asc;
-    source = seq_source_of_set set;
-    lower = None;
-    upper = None;
-  }
+let make_seq direction lower upper cmp (set : 'a t) =
+  let source = seq_source_of_set set and set_cmp = set.cmp in
+  match cmp with
+  | None -> { set_cmp; source; direction; lower; upper; slice_bounds = None }
+  | Some cmp ->
+      { set_cmp; source; direction; lower = None; upper = None;
+        slice_bounds = Some (cmp, lower, upper) }
 
-let rseq (set : 'a t) =
-  {
-    set_cmp = set.cmp;
-    direction = Desc;
-    source = seq_source_of_set set;
-    lower = None;
-    upper = None;
-  }
+let seq set = make_seq Asc None None None set
+let rseq set = make_seq Desc None None None set
+
+(* Slice bounds may be probes that only make sense on the right of the
+   slice comparator. Seek keys use the set order. Intersect the two ranges
+   on stored keys so seeking does not have to load the first leaf. *)
+let scan_bounds seq =
+  match seq.slice_bounds, seq.lower, seq.upper with
+  | None, _, _ -> seq.set_cmp, seq.lower, seq.upper
+  | Some bounds, None, None -> bounds
+  | Some (cmp, from_, to_), lower, upper ->
+      let compare_to_range value _ =
+        if not (lower_ok cmp from_ value && lower_ok seq.set_cmp lower value) then -1
+        else if not (upper_ok cmp to_ value && upper_ok seq.set_cmp upper value) then 1
+        else 0
+      in
+      let bound a b = match a with Some _ -> a | None -> b in
+      compare_to_range, bound lower from_, bound upper to_
 
 let seq_to_list (seq : 'a seq) =
+  let cmp, lower, upper = scan_bounds seq in
   match (seq.source, seq.direction) with
   | Seq_empty, (Asc | Desc) -> []
   | Seq_tree { storage; root }, Asc ->
-      slice_tree storage seq.set_cmp seq.lower seq.upper root
+      slice_tree storage cmp lower upper root
   | Seq_tree { storage; root }, Desc ->
-      reverse_slice_tree storage seq.set_cmp seq.upper seq.lower root
+      reverse_slice_tree storage cmp upper lower root
   | Seq_deferred { storage; address }, Asc ->
-      slice_deferred storage seq.set_cmp seq.lower seq.upper address
+      slice_deferred storage cmp lower upper address
   | Seq_deferred { storage; address }, Desc ->
-      reverse_slice_deferred storage seq.set_cmp seq.upper seq.lower address
+      reverse_slice_deferred storage cmp upper lower address
 
 let to_seq (seq : 'a seq) =
+  let cmp, lower, upper = scan_bounds seq in
   match (seq.source, seq.direction) with
   | Seq_empty, (Asc | Desc) -> Seq.empty
   | Seq_tree { storage; root }, Asc ->
-      cursor_seq storage seq.set_cmp Asc seq.lower seq.upper (Cursor_node root)
+      cursor_seq storage cmp Asc lower upper (Cursor_node root)
   | Seq_tree { storage; root }, Desc ->
-      cursor_seq storage seq.set_cmp Desc seq.lower seq.upper (Cursor_node root)
+      cursor_seq storage cmp Desc lower upper (Cursor_node root)
   | Seq_deferred { storage; address }, Asc ->
-      cursor_seq (Some storage) seq.set_cmp Asc seq.lower seq.upper
+      cursor_seq (Some storage) cmp Asc lower upper
         (Cursor_address address)
   | Seq_deferred { storage; address }, Desc ->
-      cursor_seq (Some storage) seq.set_cmp Desc seq.lower seq.upper
+      cursor_seq (Some storage) cmp Desc lower upper
         (Cursor_address address)
 
 let seq_reverse (seq : 'a seq) =
@@ -1937,40 +2370,22 @@ let seq_reverse (seq : 'a seq) =
   { seq with direction }
 
 let fold_seq f init (seq : 'a seq) =
+  let cmp, lower, upper = scan_bounds seq in
   match (seq.source, seq.direction) with
   | Seq_empty, (Asc | Desc) -> init
   | Seq_tree { storage; root }, Asc ->
-      cursor_fold storage seq.set_cmp Asc seq.lower seq.upper (Cursor_node root)
-        f init
+      fold_range_node_asc storage cmp lower upper f init root
   | Seq_tree { storage; root }, Desc ->
-      cursor_fold storage seq.set_cmp Desc seq.lower seq.upper (Cursor_node root)
-        f init
+      fold_range_node_desc storage cmp lower upper f init root
   | Seq_deferred { storage; address }, Asc ->
-      cursor_fold (Some storage) seq.set_cmp Asc seq.lower seq.upper
+      cursor_fold (Some storage) cmp Asc lower upper
         (Cursor_address address) f init
   | Seq_deferred { storage; address }, Desc ->
-      cursor_fold (Some storage) seq.set_cmp Desc seq.lower seq.upper
+      cursor_fold (Some storage) cmp Desc lower upper
         (Cursor_address address) f init
 
-let slice_seq ?from_ ?to_ ?cmp (set : 'a t) =
-  let set_cmp = Option.value ~default:set.cmp cmp |> normalize_cmp in
-  {
-    set_cmp;
-    direction = Asc;
-    source = seq_source_of_set set;
-    lower = from_;
-    upper = to_;
-  }
-
-let rslice_seq ?from_ ?to_ ?cmp (set : 'a t) =
-  let set_cmp = Option.value ~default:set.cmp cmp |> normalize_cmp in
-  {
-    set_cmp;
-    direction = Desc;
-    source = seq_source_of_set set;
-    lower = to_;
-    upper = from_;
-  }
+let slice_seq ?from_ ?to_ ?cmp set = make_seq Asc from_ to_ cmp set
+let rslice_seq ?from_ ?to_ ?cmp set = make_seq Desc to_ from_ cmp set
 
 let max_bound cmp left right =
   match (left, right) with

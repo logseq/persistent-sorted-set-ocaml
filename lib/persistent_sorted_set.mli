@@ -46,8 +46,19 @@ val of_sorted_array_by :
   'a t
 
 val add : 'a -> 'a t -> 'a t
+val add_sorted_array : 'a array -> 'a t -> 'a t
+val add_array : 'a array -> 'a t -> 'a t
 val remove : 'a -> 'a t -> 'a t
+val remove_by : cmp:'a comparator -> 'a -> 'a t -> 'a t
+(** Use a search comparator for this removal only. Comparing stored keys
+    against the target must be monotone in physical order, with exactly
+    one zero for a present target. The returned set retains its comparator. *)
+
 val mem : 'a -> 'a t -> bool
+val known_count : 'a t -> int option
+(** The exact size when available without reading storage. Restoring without
+    a count leaves it unknown, including after incremental edits. *)
+
 val count : 'a t -> int
 val to_list : 'a t -> 'a list
 val fold : ('acc -> 'a -> 'acc) -> 'acc -> 'a t -> 'acc
@@ -58,11 +69,16 @@ val seq_to_list : 'a seq -> 'a list
 val to_seq : 'a seq -> 'a Seq.t
 val seq_reverse : 'a seq -> 'a seq
 val fold_seq : ('acc -> 'a -> 'acc) -> 'acc -> 'a seq -> 'acc
+val iter_range : ?from_:'a -> ?to_:'a -> ?cmp:'a comparator -> ('a -> unit) -> 'a t -> unit
+val fold_range : ?from_:'a -> ?to_:'a -> ?cmp:'a comparator -> ('acc -> 'a -> 'acc) -> 'acc -> 'a t -> 'acc
 val slice : ?from_:'a -> ?to_:'a -> ?cmp:'a comparator -> 'a t -> 'a list
 val rslice : ?from_:'a -> ?to_:'a -> ?cmp:'a comparator -> 'a t -> 'a list
 val slice_seq : ?from_:'a -> ?to_:'a -> ?cmp:'a comparator -> 'a t -> 'a seq
 val rslice_seq : ?from_:'a -> ?to_:'a -> ?cmp:'a comparator -> 'a t -> 'a seq
 val seek : 'a -> 'a seq -> 'a seq
+(** Advance in the current direction using the set's comparator. A custom
+    slice comparator continues to constrain the original slice bounds. *)
+
 val store : 'a t -> string * 'a t
 
 val restore :
