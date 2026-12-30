@@ -346,11 +346,13 @@ let rec node_of_refs settings = function
       |> List.map (fun refs -> (node_ref_key refs, node_branch_of_refs refs))
       |> node_of_refs settings
 
+let ceil_div_positive n divisor = 1 + ((n - 1) / divisor)
+
 let data_of_distinct_sorted_array settings values len =
   if len = 0 then Empty
   else
     let bf = settings.branching_factor in
-    let leaf_count = (len + bf - 1) / bf in
+    let leaf_count = ceil_div_positive len bf in
     let keys = Array.make leaf_count values.(0) in
     let first_leaf =
       let first_len = min bf len in
@@ -370,7 +372,7 @@ let data_of_distinct_sorted_array settings values len =
       let n = Array.length nodes in
       if n = 1 then Tree nodes.(0)
       else
-        let parent_count = (n + bf - 1) / bf in
+        let parent_count = ceil_div_positive n bf in
         let parent_keys = Array.make parent_count keys.(0) in
         let first_parent =
           let first_len = min bf n in
@@ -486,7 +488,7 @@ let branch_replace_one settings ?address keys children index key child =
   children.(index) <- child;
   tree_branch_refs_of_arrays ?first_address:address settings keys children
 
-let min_child_occupancy settings = max 1 ((settings.branching_factor + 1) / 2)
+let min_child_occupancy settings = ceil_div_positive settings.branching_factor 2
 
 let array_append left right =
   let left_length = Array.length left in
@@ -1110,7 +1112,7 @@ let dedup_sorted_array cmp values =
       (out, !write)
 
 let split_even_leaf_refs ?first_address bf values total =
-  let count = (total + bf - 1) / bf in
+  let count = ceil_div_positive total bf in
   let base = total / count in
   let rem = total mod count in
   let refs = ref [] in
@@ -1128,7 +1130,7 @@ let split_even_leaf_refs ?first_address bf values total =
   !refs
 
 let split_even_branch_refs ?first_address bf keys children total =
-  let count = (total + bf - 1) / bf in
+  let count = ceil_div_positive total bf in
   let base = total / count in
   let rem = total mod count in
   let refs = ref [] in
@@ -1627,8 +1629,10 @@ let rec fold_node storage f init = function
         (fun acc child -> fold_node storage f acc child)
         init children
 
+let known_count (set : 'a t) = set.count_cache
+
 let count (set : 'a t) =
-  match set.count_cache with
+  match known_count set with
   | Some count -> count
   | None -> (
       match set.data with

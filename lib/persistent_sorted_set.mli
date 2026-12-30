@@ -50,6 +50,10 @@ val add_sorted_array : 'a array -> 'a t -> 'a t
 val add_array : 'a array -> 'a t -> 'a t
 val remove : 'a -> 'a t -> 'a t
 val mem : 'a -> 'a t -> bool
+val known_count : 'a t -> int option
+(** The exact size when available without reading storage. Restoring without
+    a count leaves it unknown, including after incremental edits. *)
+
 val count : 'a t -> int
 val to_list : 'a t -> 'a list
 val fold : ('acc -> 'a -> 'acc) -> 'acc -> 'a t -> 'acc

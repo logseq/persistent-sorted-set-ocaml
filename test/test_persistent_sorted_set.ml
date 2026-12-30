@@ -760,6 +760,14 @@ let test_reclaimable_ref_types_release_restored_nodes_after_gc () =
   check Weak "weak"
 
 let test_settings_validate_branching_factor () =
+  let settings = { default_settings with branching_factor = max_int } in
+  let check set =
+    assert_equal_int "maximum branching factor count" 2 (count set);
+    assert_equal_list "maximum branching factor values" [ 1; 2 ] (to_list set)
+  in
+  check (of_list_by ~settings [ 2; 1 ]);
+  check (of_sorted_array_by ~settings [| 1; 2 |]);
+  check (add_sorted_array [| 1; 2 |] (empty_by ~settings ()));
   assert_raises_invalid_arg "empty_by rejects branching factors below two"
     (fun () ->
       ignore
@@ -1401,6 +1409,7 @@ let test_restore_known_count_is_lazy_and_tracks_edits () =
     count_restore_fixture (List.init 4096 Fun.id)
   in
   let restored = Option.get (Pss.restore ~count:4096 ~settings storage root) in
+  if known_count restored <> Some 4096 then failwith "expected the supplied count";
   assert_equal_int "known-count restore is lazy" 0 !reads;
   List.iter
     (fun _ ->
@@ -1409,6 +1418,7 @@ let test_restore_known_count_is_lazy_and_tracks_edits () =
     [ 1; 2 ];
   let added = Pss.add 4096 restored in
   let after_edit = !reads in
+  if known_count added <> Some 4097 then failwith "unexpected count after insertion";
   assert_equal_int "cached add count" 4097 (Pss.count added);
   assert_equal_int "count after add does not read nodes" after_edit !reads;
   let duplicate = Pss.add 4096 added in
@@ -1443,6 +1453,7 @@ let test_restore_without_count_remains_compatible () =
     count_restore_fixture (List.init 100 Fun.id)
   in
   let restored = Option.get (Pss.restore ~settings storage root) in
+  if known_count restored <> None then failwith "unexpected count without metadata";
   assert_equal_int "legacy restore remains lazy" 0 !reads;
   assert_equal_int "legacy restore computes actual count" 100
     (Pss.count restored);
@@ -2752,6 +2763,14 @@ let test_slice_asymmetric_bound_comparator () =
   in
   assert_equal_list "fold_range passes (tree_key, bound)"
     [ (199, 100) ] fold_acc;
+  List.iter
+    (fun seq ->
+      assert_equal_list "cursor passes (tree_key, bound)" [ (199, 100) ]
+        (to_seq seq |> List.of_seq);
+      assert_equal_list "fold_seq passes (tree_key, bound)" [ (199, 100) ]
+        (fold_seq (fun acc x -> x :: acc) [] seq))
+    [ slice_seq ~from_:bound ~to_:bound ~cmp:asym_cmp set;
+      rslice_seq ~from_:bound ~to_:bound ~cmp:asym_cmp set ];
   assert_equal_list "slice_seq passes (tree_key, bound)"
     [ (199, 100) ] (slice_seq ~from_:bound ~to_:bound ~cmp:asym_cmp set |> seq_to_list);
   assert_equal_list "rslice_seq passes (tree_key, bound)"
